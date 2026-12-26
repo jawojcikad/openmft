@@ -121,11 +121,18 @@ fn inspect_edifact(text: &str) -> EdiInspection {
         }
         let elements = split_edifact_elements(clean, element_sep, release_char);
         let tag = elements.first().map(|s| s.as_str()).unwrap_or("");
+        if saw_unz {
+            errors.push(format!("unexpected trailing segment '{tag}' after UNZ"));
+            continue;
+        }
         if in_message {
             current_msg_segments += 1;
         }
         match tag {
             "UNB" => {
+                if saw_unb {
+                    errors.push("duplicate UNB interchange header in single payload".into());
+                }
                 saw_unb = true;
                 sender_id = elements
                     .get(2)
@@ -154,16 +161,19 @@ fn inspect_edifact(text: &str) -> EdiInspection {
                     errors.push("UNT encountered without matching UNH".into());
                 } else {
                     message_count += 1;
-                    if let Some(declared_str) = elements.get(1) {
-                        if let Ok(declared) = declared_str.trim().parse::<usize>() {
-                            if declared != current_msg_segments {
+                    match elements.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        Some(declared_str) => match declared_str.parse::<usize>() {
+                            Ok(declared) if declared != current_msg_segments => {
                                 errors.push(format!(
                                     "UNT segment count mismatch: declared {declared}, actual {current_msg_segments}"
                                 ));
                             }
-                        } else {
-                            errors.push(format!("invalid UNT segment count '{declared_str}'"));
-                        }
+                            Ok(_) => {}
+                            Err(_) => {
+                                errors.push(format!("invalid UNT segment count '{declared_str}'"));
+                            }
+                        },
+                        None => errors.push("UNT missing mandatory segment count".into()),
                     }
                     if let (Some(unh_ref), Some(unt_ref)) = (&current_msg_ref, elements.get(2))
                         && unh_ref != unt_ref.trim()
@@ -179,16 +189,19 @@ fn inspect_edifact(text: &str) -> EdiInspection {
             }
             "UNZ" => {
                 saw_unz = true;
-                if let Some(declared_count) = elements.get(1) {
-                    if let Ok(declared) = declared_count.trim().parse::<usize>() {
-                        if declared != message_count {
+                match elements.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    Some(declared_count) => match declared_count.parse::<usize>() {
+                        Ok(declared) if declared != message_count => {
                             errors.push(format!(
                                 "UNZ message count mismatch: declared {declared}, actual {message_count}"
                             ));
                         }
-                    } else {
-                        errors.push(format!("invalid UNZ message count '{declared_count}'"));
-                    }
+                        Ok(_) => {}
+                        Err(_) => {
+                            errors.push(format!("invalid UNZ message count '{declared_count}'"));
+                        }
+                    },
+                    None => errors.push("UNZ missing mandatory message count".into()),
                 }
                 if let (Some(unb_icn), Some(unz_icn)) = (&icn, elements.get(2))
                     && unb_icn != unz_icn.trim()
@@ -291,6 +304,19 @@ fn inspect_x12(text: &str) -> EdiInspection {
 
     let element_sep = chars[3];
     let segment_term = chars[105];
+    if element_sep == segment_term {
+        return EdiInspection {
+            standard: EdiStandard::X12,
+            valid: false,
+            sender_id: None,
+            receiver_id: None,
+            interchange_control_number: None,
+            message_types: Vec::new(),
+            message_count: 0,
+            segment_count: 0,
+            errors: vec!["X12 ISA element separator and segment terminator cannot be identical".into()],
+        };
+    }
 
     let segments: Vec<&str> = text
         .split(segment_term)
@@ -313,6 +339,10 @@ fn inspect_x12(text: &str) -> EdiInspection {
     for seg in &segments {
         let elements: Vec<&str> = seg.split(element_sep).collect();
         let tag = *elements.first().unwrap_or(&"");
+        if saw_iea {
+            errors.push(format!("unexpected trailing segment '{tag}' after IEA"));
+            continue;
+        }
         if in_st {
             current_st_segments += 1;
         }
@@ -341,13 +371,17 @@ fn inspect_x12(text: &str) -> EdiInspection {
                     errors.push("SE without matching ST".into());
                 } else {
                     message_count += 1;
-                    if let Some(decl_str) = elements.get(1)
-                        && let Ok(declared) = decl_str.trim().parse::<usize>()
-                        && declared != current_st_segments
-                    {
-                        errors.push(format!(
-                            "SE segment count mismatch: declared {declared}, actual {current_st_segments}"
-                        ));
+                    match elements.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        Some(decl_str) => match decl_str.parse::<usize>() {
+                            Ok(declared) if declared != current_st_segments => {
+                                errors.push(format!(
+                                    "SE segment count mismatch: declared {declared}, actual {current_st_segments}"
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(_) => errors.push(format!("invalid SE segment count '{decl_str}'")),
+                        },
+                        None => errors.push("SE missing mandatory segment count".into()),
                     }
                     if let (Some(st_c), Some(se_c)) = (&current_st_ctrl, elements.get(2))
                         && st_c != se_c.trim()
@@ -363,13 +397,17 @@ fn inspect_x12(text: &str) -> EdiInspection {
             }
             "IEA" => {
                 saw_iea = true;
-                if let Some(decl_groups) = elements.get(1)
-                    && let Ok(declared) = decl_groups.trim().parse::<usize>()
-                    && declared != group_count
-                {
-                    errors.push(format!(
-                        "IEA functional group count mismatch: declared {declared}, actual {group_count}"
-                    ));
+                match elements.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    Some(decl_groups) => match decl_groups.parse::<usize>() {
+                        Ok(declared) if declared != group_count => {
+                            errors.push(format!(
+                                "IEA functional group count mismatch: declared {declared}, actual {group_count}"
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(_) => errors.push(format!("invalid IEA group count '{decl_groups}'")),
+                    },
+                    None => errors.push("IEA missing mandatory functional group count".into()),
                 }
                 if let (Some(isa_icn), Some(iea_icn)) = (&icn, elements.get(2))
                     && isa_icn != iea_icn.trim()

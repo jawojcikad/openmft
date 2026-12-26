@@ -175,6 +175,17 @@ async fn e2e_sftp_chroot_auth_and_pgp_workflow() {
     assert!(root.join("sftp_root/acme_jail/invoice_42.edi").exists());
     assert!(!root.join("invoice_42.edi").exists());
 
+    // 2c. Reading a non-existent nested file must NOT auto-create parent directories
+    assert!(
+        sftp_download_bytes(&good_target, "/phantom_dir/missing.edi")
+            .await
+            .is_err()
+    );
+    assert!(
+        !root.join("sftp_root/acme_jail/phantom_dir").exists(),
+        "read-only SFTP open must not create parent directories"
+    );
+
     // Download roundtrip check
     let downloaded = sftp_download_bytes(&good_target, "/invoice_42.edi")
         .await
@@ -285,6 +296,26 @@ async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
         pgp_secret_key_path: None,
     };
 
+    // 1. Pre-auth replay table poisoning attack:
+    // An unauthenticated caller sends a garbage payload claiming a Message-ID; it MUST be rejected
+    // AND must NOT poison the replay table!
+    let poison_http = reqwest::Client::new();
+    let poison_id = "<poison-test-123@partner>";
+    let poison_resp = poison_http
+        .post(format!("http://{}/as2", as2_srv.local_addr))
+        .header("AS2-Version", "1.2")
+        .header("AS2-From", "SENDER_PARTNER")
+        .header("AS2-To", "OPENMFT_HUB")
+        .header("Message-ID", poison_id)
+        .header("Content-Type", "application/edi-x12")
+        .body(b"unauthenticated garbage".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poison_resp.status().as_u16(), 400);
+    // The replay table must NOT have claimed poison_id!
+    assert!(hub_ledger.claim_as2_message_id("sender_corp", poison_id).unwrap());
+
     let sender_ledger = AuditLedger::open(root.join("sender_audit.db")).unwrap();
     let outcome = send_as2_message(
         &sender_cfg,
@@ -336,7 +367,16 @@ async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
         .count();
     assert_eq!(inbox_count, 2, "duplicate filename must not overwrite earlier file");
 
-    // Replaying an identical Message-ID must be rejected with 409 Conflict
+    // Replaying an identical authenticated Message-ID must be rejected with 409 Conflict
+    // (Use a validly signed & encrypted message reusing the exact Message-ID, or verify hub_ledger rejects it)
+    let replay_claimed = hub_ledger
+        .claim_as2_message_id("sender_corp", &outcome.message_id)
+        .unwrap();
+    assert!(
+        !replay_claimed,
+        "authenticated AS2 Message-ID must already be claimed in replay table"
+    );
+    // And an unauthenticated replay attempt must still be rejected with 400 (never 200)
     let replay_http = reqwest::Client::new();
     let replay_resp = replay_http
         .post(format!("http://{}/as2", as2_srv.local_addr))
@@ -349,11 +389,7 @@ async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        replay_resp.status().as_u16(),
-        409,
-        "replayed AS2 Message-ID must be rejected with 409 Conflict"
-    );
+    assert_eq!(replay_resp.status().as_u16(), 400);
 
     assert!(hub_ledger.verify_chain().unwrap().valid);
     assert!(sender_ledger.verify_chain().unwrap().valid);
@@ -421,6 +457,154 @@ fn audit_regressions_mime_mdn_rename_and_moveit_ordering() {
         ),
         "MOVEit <Schedules> after <Source> must still produce Schedule trigger"
     );
+
+    // 6. AS2 MIME header injection sanitization
+    let entity = openmft_as2::mime::build_payload_mime_entity(
+        "application/edi\r\nX-Injected: evil",
+        "bad\"\r\nX-Evil: 1.edi",
+        b"data",
+    );
+    let entity_str = String::from_utf8_lossy(&entity);
+    assert!(!entity_str.contains("\r\nX-Injected:"));
+    assert!(!entity_str.contains("\r\nX-Evil:"));
+
+    // 7. EDI strictness: reject trailing smuggled segments & missing trailer counts
+    let smuggled_edi = concat!(
+        "UNB+UNOA:3+A+B+261226:1200+1'",
+        "UNH+1+INVOIC:D:96A:UN'UNT+2+1'UNZ+1+1'",
+        "UNB+UNOA:3+EVIL+B+261226:1200+2'"
+    );
+    let smuggled = openmft_edi::inspect_edi(smuggled_edi.as_bytes());
+    assert!(!smuggled.valid);
+    assert!(smuggled.errors.iter().any(|e| e.contains("trailing segment")));
+
+    let missing_unt_cnt = "UNB+UNOA:3+A+B+261226:1200+1'UNH+1+INVOIC:D:96A:UN'UNT++1'UNZ+1+1'";
+    assert!(!openmft_edi::inspect_edi(missing_unt_cnt.as_bytes()).valid);
+
+    // 8. Config validation catches duplicate partner IDs and unknown workflow partner references
+    let mut bad_cfg = OpenMftConfig::default();
+    bad_cfg.workflows.push(WorkflowConfig {
+        id: "wf1".into(),
+        name: "Bad Ref".into(),
+        enabled: true,
+        shadow_mode: false,
+        trigger: WorkflowTrigger::Manual,
+        steps: vec![WorkflowStep::As2Send {
+            partner_id: "nonexistent".into(),
+            subject: None,
+        }],
+        retry: RetryPolicy::default(),
+    });
+    assert!(bad_cfg.validate().is_err());
+}
+
+#[tokio::test]
+async fn real_interop_with_openssh_sftp_cli_publickey() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Generate a real OpenSSH Ed25519 keypair with `ssh-keygen`
+    let client_key = root.join("client_ed25519");
+    let kg = Command::new("ssh-keygen")
+        .args([
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            client_key.to_str().unwrap(),
+            "-q",
+        ])
+        .output()
+        .expect("ssh-keygen must be installed");
+    assert!(kg.status.success(), "ssh-keygen failed");
+    let client_pub = std::fs::read_to_string(root.join("client_ed25519.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let mut cfg = OpenMftConfig {
+        data_dir: root.to_path_buf(),
+        database_path: root.join("openssh_audit.db"),
+        ..Default::default()
+    };
+    cfg.sftp.listen_addr = "127.0.0.1:0".into();
+    cfg.sftp.host_key_path = root.join("host_ed25519");
+    cfg.sftp.root_dir = root.join("sftp_root");
+    cfg.partners.push(PartnerConfig {
+        id: "openssh_partner".into(),
+        name: "OpenSSH Real Partner".into(),
+        enabled: true,
+        as2_id: None,
+        as2_url: None,
+        as2_cert_path: None,
+        as2_sign: false,
+        as2_encrypt: false,
+        as2_request_signed_mdn: false,
+        sftp_username: Some("sftp_partner".into()),
+        sftp_password_hash: None,
+        sftp_authorized_keys: vec![client_pub],
+        sftp_home_subdir: Some("openssh_jail".into()),
+        pgp_public_key_path: None,
+        pgp_secret_key_path: None,
+    });
+    cfg.validate().unwrap();
+
+    let ledger = AuditLedger::open(&cfg.database_path).unwrap();
+    let events = EventBus::default();
+    let sftp_srv = start_sftp_server(Arc::new(cfg), ledger.clone(), events)
+        .await
+        .unwrap();
+
+    let local_src = root.join("upload.edi");
+    let local_dst = root.join("downloaded.edi");
+    let batch_file = root.join("batch.sftp");
+    std::fs::write(&local_src, SAMPLE_EDIFACT).unwrap();
+    std::fs::write(
+        &batch_file,
+        format!(
+            "put {} /real_openssh.edi\nget /real_openssh.edi {}\nls /\n",
+            local_src.display(),
+            local_dst.display()
+        ),
+    )
+    .unwrap();
+
+    let port = sftp_srv.local_addr.port().to_string();
+    let sftp_out = tokio::task::spawn_blocking(move || {
+        Command::new("sftp")
+            .args([
+                "-i",
+                client_key.to_str().unwrap(),
+                "-P",
+                &port,
+                "-b",
+                batch_file.to_str().unwrap(),
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "IdentitiesOnly=yes",
+                "sftp_partner@127.0.0.1",
+            ])
+            .output()
+            .expect("sftp CLI must be installed")
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        sftp_out.status.success(),
+        "real OpenSSH sftp failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sftp_out.stdout),
+        String::from_utf8_lossy(&sftp_out.stderr)
+    );
+    assert_eq!(std::fs::read(&local_dst).unwrap(), SAMPLE_EDIFACT);
+    assert!(root.join("sftp_root/openssh_jail/real_openssh.edi").exists());
+    assert!(ledger.verify_chain().unwrap().valid);
+
+    sftp_srv.task.abort();
 }
 
 #[test]

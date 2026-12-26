@@ -472,7 +472,7 @@ impl AuditLedger {
             SELECT run_id, workflow_id, started_at, finished_at, status, shadow_mode,
                    input_file, input_sha256, output_file, output_sha256, steps_json, error_message
             FROM workflow_runs
-            ORDER BY started_at DESC
+            ORDER BY rowid DESC
             LIMIT ?1
             "#,
         )?;

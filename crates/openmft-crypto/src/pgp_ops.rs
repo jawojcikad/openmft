@@ -7,8 +7,10 @@ use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::types::{KeyDetails, Password};
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
+
+const MAX_PGP_OUTPUT_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB decompression-bomb cap
 
 pub struct GeneratedPgpKeypair {
     pub fingerprint: String,
@@ -144,9 +146,21 @@ pub fn decrypt_bytes(
             .decompress()
             .context("failed to decompress decrypted OpenPGP payload")?;
     }
-    decrypted
-        .as_data_vec()
-        .context("failed to extract plaintext from decrypted OpenPGP message")
+    read_message_bounded(&mut decrypted)
+}
+
+fn read_message_bounded(msg: &mut Message<'_>) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut limited = msg.take(MAX_PGP_OUTPUT_BYTES + 1);
+    limited
+        .read_to_end(&mut out)
+        .context("failed to extract plaintext from OpenPGP message")?;
+    if out.len() as u64 > MAX_PGP_OUTPUT_BYTES {
+        return Err(anyhow!(
+            "OpenPGP payload exceeded maximum safety limit ({MAX_PGP_OUTPUT_BYTES} bytes)"
+        ));
+    }
+    Ok(out)
 }
 
 /// Create a signed OpenPGP message (binary or armored).
@@ -191,9 +205,7 @@ pub fn verify_bytes(public_key: &SignedPublicKey, signed_msg: &[u8]) -> Result<V
             .decompress()
             .context("failed to decompress signed OpenPGP message")?;
     }
-    let data = msg
-        .as_data_vec()
-        .context("failed to read signed OpenPGP data")?;
+    let data = read_message_bounded(&mut msg)?;
 
     // Try verifying against primary key or any signing subkey
     if msg.verify(&public_key.primary_key).is_ok() {
@@ -229,5 +241,15 @@ mod tests {
         let signed = sign_bytes(&sec_key, None, plaintext, true).unwrap();
         let verified = verify_bytes(&pub_key, &signed).unwrap();
         assert_eq!(verified, plaintext);
+
+        // Unsigned literal OpenPGP message MUST be rejected by verify_bytes
+        let mut rng = rand::rng();
+        let unsigned = MessageBuilder::from_bytes("", plaintext.to_vec())
+            .to_vec(&mut rng)
+            .unwrap();
+        assert!(
+            verify_bytes(&pub_key, &unsigned).is_err(),
+            "unsigned OpenPGP literal message must fail signature verification"
+        );
     }
 }

@@ -1,6 +1,6 @@
 use crate::engine::execute_workflow_on_file;
 use anyhow::Result;
-use openmft_core::{AuditLedger, OpenMftConfig, WorkflowConfig};
+use openmft_core::{AuditLedger, OpenMftConfig, WorkflowConfig, WorkflowStep};
 use openmft_crypto::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,7 @@ pub struct ShadowDiffReport {
     pub missing_in_baseline: usize,
     pub missing_in_openmft: usize,
     pub parity_percent: f64,
+    pub non_deterministic_warnings: Vec<String>,
     pub entries: Vec<ShadowDiffEntry>,
 }
 
@@ -144,6 +145,24 @@ pub async fn run_shadow_diff(
         ((exact_matches as f64 / total as f64) * 1000.0).round() / 10.0
     };
 
+    let mut non_deterministic_warnings = Vec::new();
+    for step in &workflow.steps {
+        match step {
+            WorkflowStep::PgpEncrypt { .. } => non_deterministic_warnings.push(
+                "pgp_encrypt uses random session keys; raw ciphertext SHA-256 will differ from legacy baseline (compare decrypted plaintext)".into(),
+            ),
+            WorkflowStep::PgpSign { .. } => non_deterministic_warnings.push(
+                "pgp_sign embeds signing timestamps; raw signed output SHA-256 may differ from legacy baseline".into(),
+            ),
+            WorkflowStep::Rename { template } if template.contains("{uuid}") || template.contains("{timestamp}") => {
+                non_deterministic_warnings.push(format!(
+                    "rename template '{template}' contains non-deterministic placeholder"
+                ));
+            }
+            _ => {}
+        }
+    }
+
     Ok(ShadowDiffReport {
         workflow_id: workflow.id.clone(),
         total_files_compared: total,
@@ -152,6 +171,7 @@ pub async fn run_shadow_diff(
         missing_in_baseline,
         missing_in_openmft,
         parity_percent,
+        non_deterministic_warnings,
         entries,
     })
 }

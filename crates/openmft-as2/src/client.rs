@@ -80,7 +80,11 @@ pub async fn send_as2_message(
         wire_ct = "application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m".to_string();
     }
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .context("build AS2 HTTP client")?;
     let mut http_req = client
         .post(partner_url)
         .header("AS2-Version", "1.2")
@@ -167,6 +171,13 @@ pub async fn send_as2_message(
 
     if partner.as2_request_signed_mdn && !parsed_mdn.signature_verified {
         return Err(anyhow!("requested signed MDN, but partner returned unsigned MDN"));
+    }
+    if let Some(orig_id) = &parsed_mdn.original_message_id
+        && orig_id != &message_id
+    {
+        return Err(anyhow!(
+            "AS2 MDN Original-Message-ID mismatch: sent={message_id}, returned={orig_id}"
+        ));
     }
     if !mic_matched {
         return Err(anyhow!(

@@ -67,12 +67,14 @@ async fn handle_as2_inbound(
     body: Bytes,
 ) -> Response {
     let as2_from = header_str(&headers, "as2-from")
-        .map(|s| s.trim_matches('"').to_string())
+        .map(|s| mime::sanitize_header_value(s.trim_matches('"')))
         .unwrap_or_default();
     let as2_to = header_str(&headers, "as2-to")
-        .map(|s| s.trim_matches('"').to_string())
+        .map(|s| mime::sanitize_header_value(s.trim_matches('"')))
         .unwrap_or_default();
     let message_id = header_str(&headers, "message-id")
+        .map(|s| mime::sanitize_header_value(&s))
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("<{}@openmft>", uuid::Uuid::new_v4()));
     let content_type = header_str(&headers, "content-type")
         .unwrap_or_else(|| "application/octet-stream".into());
@@ -111,35 +113,8 @@ async fn handle_as2_inbound(
         return (StatusCode::FORBIDDEN, "Trading partner disabled").into_response();
     }
 
-    // RFC 4130 Replay protection: reject duplicate (partner_id, Message-ID)
-    match state.ledger.claim_as2_message_id(&partner.id, &message_id) {
-        Ok(true) => {}
-        Ok(false) => {
-            let _ = state.ledger.record(NewAuditEvent {
-                protocol: "as2".into(),
-                action: "receive".into(),
-                direction: "inbound".into(),
-                partner_id: Some(partner.id.clone()),
-                filename: None,
-                bytes: Some(body.len() as u64),
-                sha256: Some(sha256_hex(&body)),
-                mic: None,
-                mdn_status: Some("failed/duplicate-message-id".into()),
-                status: "rejected".into(),
-                detail: serde_json::json!({"message_id": message_id, "reason": "duplicate Message-ID replay rejected"}),
-            });
-            return (StatusCode::CONFLICT, "Duplicate AS2 Message-ID rejected").into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("replay check failed: {e}"),
-            )
-                .into_response();
-        }
-    }
-
-    // Load local cert/key if present
+    // Load local cert/key if present (NOTE: replay claim happens ONLY AFTER crypto authentication
+    // succeeds so unauthenticated callers cannot poison the replay table!)
     let local_cert = x509_ops::load_certificate(&state.config.as2.cert_path).ok();
     let local_key = x509_ops::load_rsa_private_key(&state.config.as2.key_path).ok();
     let partner_cert = partner
@@ -283,6 +258,34 @@ async fn handle_as2_inbound(
             }
             (current_body.clone(), current_body.clone(), None)
         };
+
+    // RFC 4130 Replay protection: claim (partner_id, Message-ID) ONLY AFTER decryption & signature verification!
+    match state.ledger.claim_as2_message_id(&partner.id, &message_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = state.ledger.record(NewAuditEvent {
+                protocol: "as2".into(),
+                action: "receive".into(),
+                direction: "inbound".into(),
+                partner_id: Some(partner.id.clone()),
+                filename: None,
+                bytes: Some(payload_bytes.len() as u64),
+                sha256: Some(sha256_hex(&payload_bytes)),
+                mic: None,
+                mdn_status: Some("failed/duplicate-message-id".into()),
+                status: "rejected".into(),
+                detail: serde_json::json!({"message_id": message_id, "reason": "duplicate authenticated Message-ID replay rejected"}),
+            });
+            return (StatusCode::CONFLICT, "Duplicate AS2 Message-ID rejected").into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("replay check failed: {e}"),
+            )
+                .into_response();
+        }
+    }
 
     let mic = mime::compute_mic_sha256(&canonical_for_mic);
     let payload_sha256 = sha256_hex(&payload_bytes);

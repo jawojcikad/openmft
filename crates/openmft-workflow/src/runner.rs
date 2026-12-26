@@ -10,7 +10,11 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
+
+const MAX_CONCURRENT_WATCH_RUNS: usize = 16;
+const MAX_TRACKED_FILE_SIGNATURES: usize = 4096;
 
 /// Spawn background workflow runners:
 /// 1) Event-driven trigger listener (SftpUpload & As2Receive)
@@ -160,6 +164,7 @@ pub fn start_workflow_daemons(
                 }
                 info!(workflow = %wf_clone.id, dir = ?watch_dir, "FolderWatch active");
                 let mut seen_files: HashMap<PathBuf, (u64, Option<SystemTime>)> = HashMap::new();
+                let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WATCH_RUNS));
 
                 while let Some(ev) = rx.recv().await {
                     // Prefer Close(Write) / Create / Name(rename-into-dir) to avoid firing mid-write
@@ -170,6 +175,9 @@ pub fn start_workflow_daemons(
                             | EventKind::Modify(notify::event::ModifyKind::Name(_))
                     );
                     if trigger_event {
+                        if seen_files.len() > MAX_TRACKED_FILE_SIGNATURES {
+                            seen_files.retain(|k, _| k.exists());
+                        }
                         for p in ev.paths {
                             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                             // Ignore hidden atomic staging files like `.tmp.*`
@@ -188,19 +196,29 @@ pub fn start_workflow_daemons(
                                 }
                                 seen_files.insert(p.clone(), sig);
                             }
-                            if let Err(e) = execute_workflow_on_file(
-                                &cfg,
-                                &wf_clone,
-                                &p,
-                                None,
-                                None,
-                                &l,
-                                Some(&bus),
-                            )
-                            .await
-                            {
-                                warn!(workflow = %wf_clone.id, file = ?p, "FolderWatch run failed: {e}");
-                            }
+                            let Ok(permit) = sem.clone().acquire_owned().await else {
+                                break;
+                            };
+                            let cfg2 = cfg.clone();
+                            let wf2 = wf_clone.clone();
+                            let l2 = l.clone();
+                            let b2 = bus.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                if let Err(e) = execute_workflow_on_file(
+                                    &cfg2,
+                                    &wf2,
+                                    &p,
+                                    None,
+                                    None,
+                                    &l2,
+                                    Some(&b2),
+                                )
+                                .await
+                                {
+                                    warn!(workflow = %wf2.id, file = ?p, "FolderWatch run failed: {e}");
+                                }
+                            });
                         }
                     }
                 }
@@ -225,6 +243,9 @@ pub fn start_workflow_daemons(
             let mut ticker = tokio::time::interval(Duration::from_secs(15));
             loop {
                 ticker.tick().await;
+                if processed_files.len() > MAX_TRACKED_FILE_SIGNATURES {
+                    processed_files.retain(|(_, path), _| path.exists());
+                }
                 let now = Utc::now();
                 let minute_bucket = now.timestamp() / 60;
                 for wf in cfg.workflows.iter().filter(|w| w.enabled) {

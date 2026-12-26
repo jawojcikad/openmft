@@ -86,8 +86,9 @@
     </div>
     <div class="row" style="margin:0">
       <span class="pill ok" id="chain-badge">Chain: checking...</span>
+      <button class="btn" onclick="setApiToken()">API Token</button>
       <button class="btn" onclick="verifyChain()">Verify Audit Chain</button>
-      <a class="btn" href="/api/compliance/export" style="text-decoration:none">Export Compliance Pack</a>
+      <button class="btn" onclick="exportCompliance()">Export Compliance Pack</button>
     </div>
   </header>
 
@@ -203,6 +204,39 @@
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
     }
+    function setApiToken() {
+      const cur = sessionStorage.getItem('openmft_api_token') || '';
+      const val = prompt('Enter OpenMFT Bearer API token (leave blank to clear):', cur);
+      if (val === null) return;
+      if (val.trim()) sessionStorage.setItem('openmft_api_token', val.trim());
+      else sessionStorage.removeItem('openmft_api_token');
+      refreshAll();
+    }
+    async function authFetch(url, opts = {}) {
+      const tok = sessionStorage.getItem('openmft_api_token');
+      const headers = Object.assign({}, opts.headers || {});
+      if (tok) headers['Authorization'] = 'Bearer ' + tok;
+      const resp = await fetch(url, Object.assign({}, opts, { headers }));
+      if (resp.status === 401) {
+        const entered = prompt('Authentication required. Enter OpenMFT Bearer API token:');
+        if (entered && entered.trim()) {
+          sessionStorage.setItem('openmft_api_token', entered.trim());
+          headers['Authorization'] = 'Bearer ' + entered.trim();
+          return fetch(url, Object.assign({}, opts, { headers }));
+        }
+      }
+      return resp;
+    }
+    async function exportCompliance() {
+      const resp = await authFetch('/api/compliance/export');
+      if (!resp.ok) { alert('Export failed: HTTP ' + resp.status); return; }
+      const blob = await resp.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'openmft_compliance_bundle.json';
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
     function showTab(id, btn) {
       document.querySelectorAll('main > section').forEach(s => s.classList.add('hidden'));
       document.getElementById('tab-' + id).classList.remove('hidden');
@@ -220,7 +254,9 @@
       return `<span class="pill ${cls}">${esc(st)}</span>`;
     }
     async function refreshAll() {
-      const ov = await (await fetch('/api/overview')).json();
+      const resp = await authFetch('/api/overview');
+      if (!resp.ok) return;
+      const ov = await resp.json();
       document.getElementById('node-badge').textContent = `${ov.node_id} v${ov.version}`;
       document.getElementById('rss-badge').textContent = (ov.rss_mb != null ? `${ov.rss_mb} MB RSS` : 'Rust Native');
       const cb = document.getElementById('chain-badge');
@@ -239,7 +275,9 @@
     }
     async function loadAudit() {
       const proto = document.getElementById('audit-proto').value;
-      const evs = await (await fetch('/api/audit?limit=50&protocol=' + encodeURIComponent(proto))).json();
+      const resp = await authFetch('/api/audit?limit=50&protocol=' + encodeURIComponent(proto));
+      if (!resp.ok) return;
+      const evs = await resp.json();
       document.getElementById('recent-tbody').innerHTML = evs.slice(0, 12).map(e => `
         <tr>
           <td class="mono">#${esc(e.seq)}</td>
@@ -265,7 +303,9 @@
         </tr>`).join('');
     }
     async function loadPartners() {
-      const ps = await (await fetch('/api/partners')).json();
+      const resp = await authFetch('/api/partners');
+      if (!resp.ok) return;
+      const ps = await resp.json();
       document.getElementById('partners-tbody').innerHTML = ps.map(p => {
         let certHtml = '<span class="sub">none</span>';
         if (p.certificate) {
@@ -283,7 +323,9 @@
       }).join('');
     }
     async function loadWorkflows() {
-      const data = await (await fetch('/api/workflows')).json();
+      const resp = await authFetch('/api/workflows');
+      if (!resp.ok) return;
+      const data = await resp.json();
       document.getElementById('wf-tbody').innerHTML = data.workflows.map(w => `
         <tr>
           <td class="mono">${esc(w.id)}</td>
@@ -302,7 +344,9 @@
         </tr>`).join('');
     }
     async function verifyChain() {
-      const rep = await (await fetch('/api/audit/verify', { method: 'POST' })).json();
+      const resp = await authFetch('/api/audit/verify', { method: 'POST' });
+      if (!resp.ok) { alert('Verify failed: HTTP ' + resp.status); return; }
+      const rep = await resp.json();
       alert(rep.valid
         ? `Audit chain INTACT across ${rep.total_events} events.\nHead hash: ${rep.head_hash}`
         : `TAMPER DETECTED at seq #${rep.first_broken_seq}: ${rep.reason}`);
@@ -317,7 +361,7 @@
     async function runMigrate() {
       const vendor = document.getElementById('mig-vendor').value;
       const xml = document.getElementById('mig-xml').value;
-      const resp = await fetch('/api/migrate', {
+      const resp = await authFetch('/api/migrate', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ vendor, xml })
       });
@@ -333,10 +377,12 @@
     }
     async function runEdiInspect() {
       const payload = document.getElementById('edi-input').value;
-      const res = await (await fetch('/api/edi/inspect', {
+      const resp = await authFetch('/api/edi/inspect', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ payload })
-      })).json();
+      });
+      if (!resp.ok) { document.getElementById('edi-output').textContent = await resp.text(); return; }
+      const res = await resp.json();
       document.getElementById('edi-output').textContent = JSON.stringify(res, null, 2);
     }
     refreshAll();

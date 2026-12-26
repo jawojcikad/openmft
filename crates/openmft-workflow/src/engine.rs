@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
+const MAX_DECOMPRESS_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB zip-bomb protection
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepExecutionLog {
     pub index: usize,
@@ -308,9 +310,15 @@ async fn run_steps_once(
                 });
             }
             WorkflowStep::GzipDecompress => {
-                let mut decoder = GzDecoder::new(current_bytes.as_slice());
+                let decoder = GzDecoder::new(current_bytes.as_slice());
+                let mut limited = decoder.take(MAX_DECOMPRESS_BYTES + 1);
                 let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
+                limited.read_to_end(&mut out)?;
+                if out.len() as u64 > MAX_DECOMPRESS_BYTES {
+                    return Err(anyhow!(
+                        "gzip decompression exceeded maximum safety limit ({MAX_DECOMPRESS_BYTES} bytes)"
+                    ));
+                }
                 current_bytes = out;
                 if let Some(stripped) = current_name.strip_suffix(".gz") {
                     current_name = stripped.to_string();
@@ -464,7 +472,10 @@ async fn run_steps_once(
                         detail: format!("SHADOW simulated {method} webhook to {url}"),
                     });
                 } else {
-                    let client = reqwest::Client::new();
+                    let client = reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(15))
+                        .timeout(Duration::from_secs(60))
+                        .build()?;
                     let mut req = match method.to_ascii_uppercase().as_str() {
                         "PUT" => client.put(url),
                         _ => client.post(url),

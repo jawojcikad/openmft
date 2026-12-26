@@ -24,11 +24,21 @@ pub fn to_crlf(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Strip CR, LF, NUL, and quotes to prevent MIME/MDN header injection.
+pub fn sanitize_header_value(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0' | '"'))
+        .collect()
+}
+
 /// Wrap raw payload bytes into a canonical MIME entity with Content-Type and Content-Disposition.
 pub fn build_payload_mime_entity(content_type: &str, filename: &str, payload: &[u8]) -> Vec<u8> {
+    let safe_ct = sanitize_header_value(content_type);
+    let safe_fname = sanitize_header_value(filename);
     let encoded = wrap_base64_76(payload);
     let header = format!(
-        "Content-Type: {content_type}\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\n\r\n"
+        "Content-Type: {safe_ct}\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{safe_fname}\"\r\n\r\n"
     );
     let mut out = header.into_bytes();
     out.extend_from_slice(encoded.as_bytes());
@@ -128,12 +138,16 @@ pub fn build_mdn(
     mic_sha256_b64: &str,
     sign_with: Option<(&Certificate, &PrivateKey)>,
 ) -> Result<(String, Vec<u8>)> {
+    let safe_msg_id = sanitize_header_value(original_message_id);
+    let safe_as2_id = sanitize_header_value(local_as2_id);
+    let safe_disp = sanitize_header_value(disposition);
+    let safe_mic = sanitize_header_value(mic_sha256_b64);
     let boundary = format!("----=_OpenMFT_MDN_{}", Uuid::new_v4().simple());
     let human = format!(
-        "OpenMFT AS2 Gateway processed message {original_message_id}.\r\nDisposition: {disposition}\r\n"
+        "OpenMFT AS2 Gateway processed message {safe_msg_id}.\r\nDisposition: {safe_disp}\r\n"
     );
     let machine = format!(
-        "Reporting-UA: OpenMFT/0.1\r\nOriginal-Recipient: rfc822; {local_as2_id}\r\nFinal-Recipient: rfc822; {local_as2_id}\r\nOriginal-Message-ID: {original_message_id}\r\nDisposition: {disposition}\r\nReceived-Content-MIC: {mic_sha256_b64}, sha-256\r\n"
+        "Reporting-UA: OpenMFT/0.1\r\nOriginal-Recipient: rfc822; {safe_as2_id}\r\nFinal-Recipient: rfc822; {safe_as2_id}\r\nOriginal-Message-ID: {safe_msg_id}\r\nDisposition: {safe_disp}\r\nReceived-Content-MIC: {safe_mic}, sha-256\r\n"
     );
 
     let report_body = format!(

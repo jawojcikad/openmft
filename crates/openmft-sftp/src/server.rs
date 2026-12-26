@@ -21,6 +21,8 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 const MAX_OPEN_HANDLES_PER_SESSION: usize = 64;
+/// Maximum allowed file offset (10 GiB) to prevent sparse-file disk exhaustion bombs.
+const MAX_SFTP_FILE_OFFSET: u64 = 10 * 1024 * 1024 * 1024;
 
 pub struct SftpServerHandle {
     pub local_addr: SocketAddr,
@@ -118,6 +120,35 @@ impl russh::server::Handler for SshSessionHandler {
             status: "rejected".into(),
             detail: serde_json::json!({"method": "password", "user": user, "peer": peer}),
         });
+        Ok(Auth::Reject {
+            proceed_with_methods: None,
+            partial_success: false,
+        })
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        key: russh::server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if self.over_limit {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            });
+        }
+        if let Some(partner) = self.state.config.find_partner_by_sftp_user(user)
+            && partner.enabled
+        {
+            let matched = partner.sftp_authorized_keys.iter().any(|authorized| {
+                PublicKey::from_openssh(authorized)
+                    .map(|pk| pk.key_data() == key.public_key.key_data())
+                    .unwrap_or(false)
+            });
+            if matched {
+                return Ok(Auth::Accept);
+            }
+        }
         Ok(Auth::Reject {
             proceed_with_methods: None,
             partial_success: false,
@@ -248,6 +279,7 @@ struct OpenFileHandle {
     file: fs::File,
     local_path: PathBuf,
     virtual_path: String,
+    writable: bool,
     written: bool,
     read_bytes: u64,
     written_bytes: u64,
@@ -462,7 +494,16 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
             return Err(StatusCode::Failure);
         }
         let (local, vpath) = self.resolve_sandbox_path(&filename.to_string())?;
-        if let Some(parent) = local.parent() {
+        let wants_create = pflags.contains(OpenFlags::CREATE);
+        let wants_write = pflags.contains(OpenFlags::WRITE)
+            || pflags.contains(OpenFlags::APPEND)
+            || pflags.contains(OpenFlags::TRUNCATE)
+            || wants_create;
+
+        // Only auto-create parent directories when actually creating/writing a file!
+        if wants_create
+            && let Some(parent) = local.parent()
+        {
             fs::create_dir_all(parent)
                 .await
                 .map_err(|_| StatusCode::PermissionDenied)?;
@@ -475,7 +516,7 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
         if pflags.contains(OpenFlags::WRITE) {
             opts.write(true);
         }
-        if pflags.contains(OpenFlags::CREATE) {
+        if wants_create {
             opts.create(true);
         }
         if pflags.contains(OpenFlags::TRUNCATE) {
@@ -484,7 +525,7 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
         if pflags.contains(OpenFlags::APPEND) {
             opts.append(true);
         }
-        if !pflags.contains(OpenFlags::READ) && !pflags.contains(OpenFlags::WRITE) {
+        if !pflags.contains(OpenFlags::READ) && !wants_write {
             opts.read(true);
         }
 
@@ -496,6 +537,7 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
                 file,
                 local_path: local,
                 virtual_path: vpath,
+                writable: wants_write,
                 written: false,
                 read_bytes: 0,
                 written_bytes: 0,
@@ -540,6 +582,12 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
     ) -> Result<Status, Self::Error> {
         let key = String::from_utf8_lossy(handle.as_bytes()).to_string();
         let fh = self.files.get_mut(&key).ok_or(StatusCode::Failure)?;
+        if !fh.writable {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if offset.saturating_add(data.len() as u64) > MAX_SFTP_FILE_OFFSET {
+            return Err(StatusCode::PermissionDenied);
+        }
         fh.file
             .seek(std::io::SeekFrom::Start(offset))
             .await

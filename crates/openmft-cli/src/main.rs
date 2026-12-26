@@ -428,10 +428,10 @@ fn cmd_init(dir: PathBuf) -> Result<()> {
 }
 
 async fn cmd_serve(cfg_path: PathBuf) -> Result<()> {
-    let cfg = Arc::new(
-        OpenMftConfig::load_yaml(&cfg_path)
-            .with_context(|| format!("could not load config {:?}", cfg_path))?,
-    );
+    let cfg = OpenMftConfig::load_yaml(&cfg_path)
+        .with_context(|| format!("could not load config {:?}", cfg_path))?;
+    cfg.validate().context("configuration validation failed")?;
+    let cfg = Arc::new(cfg);
     let ledger = AuditLedger::open(&cfg.database_path)?;
     let events = EventBus::default();
 

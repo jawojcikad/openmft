@@ -93,6 +93,61 @@ impl OpenMftConfig {
     pub fn find_calendar(&self, name: &str) -> Option<&BusinessCalendar> {
         self.business_calendars.iter().find(|c| c.name == name)
     }
+
+    /// Validate structural integrity of the configuration before starting network listeners.
+    pub fn validate(&self) -> Result<()> {
+        use std::collections::HashSet;
+        let mut partner_ids = HashSet::new();
+        let mut as2_ids = HashSet::new();
+        let mut sftp_users = HashSet::new();
+
+        for p in &self.partners {
+            if p.id.trim().is_empty() {
+                anyhow::bail!("partner id cannot be empty");
+            }
+            if !partner_ids.insert(&p.id) {
+                anyhow::bail!("duplicate partner id '{}'", p.id);
+            }
+            if let Some(aid) = &p.as2_id
+                && !aid.is_empty()
+                && !as2_ids.insert(aid)
+            {
+                anyhow::bail!("duplicate partner as2_id '{aid}'");
+            }
+            if let Some(u) = &p.sftp_username
+                && !u.is_empty()
+                && !sftp_users.insert(u)
+            {
+                anyhow::bail!("duplicate partner sftp_username '{u}'");
+            }
+        }
+
+        let mut wf_ids = HashSet::new();
+        for wf in &self.workflows {
+            if !wf_ids.insert(&wf.id) {
+                anyhow::bail!("duplicate workflow id '{}'", wf.id);
+            }
+            for step in &wf.steps {
+                if let WorkflowStep::As2Send { partner_id, .. } = step
+                    && !partner_ids.contains(partner_id)
+                {
+                    anyhow::bail!(
+                        "workflow '{}' references unknown AS2 partner '{}'",
+                        wf.id,
+                        partner_id
+                    );
+                }
+            }
+        }
+
+        if self.sftp.enabled && self.sftp.max_connections == 0 {
+            anyhow::bail!("sftp.max_connections must be >= 1");
+        }
+        if self.as2.enabled && self.as2.max_message_bytes == 0 {
+            anyhow::bail!("as2.max_message_bytes must be >= 1");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

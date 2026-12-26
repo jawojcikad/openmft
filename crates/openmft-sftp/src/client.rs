@@ -62,9 +62,13 @@ async fn connect_sftp(target: &SftpPushTarget) -> Result<SftpSession> {
         expected_fingerprint: target.host_key_fingerprint.clone(),
         host: format!("{}:{}", target.host, target.port),
     };
-    let mut session = client::connect(config, (target.host.as_str(), target.port), handler)
-        .await
-        .with_context(|| format!("SSH connect to {}:{} failed", target.host, target.port))?;
+    let mut session = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        client::connect(config, (target.host.as_str(), target.port), handler),
+    )
+    .await
+    .map_err(|_| anyhow!("SSH connect to {}:{} timed out after 30s", target.host, target.port))?
+    .with_context(|| format!("SSH connect to {}:{} failed", target.host, target.port))?;
 
     let authed = if let Some(key_path) = &target.private_key_path {
         let pem = std::fs::read_to_string(key_path)
