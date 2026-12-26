@@ -208,6 +208,7 @@ pub fn convert_goanywhere_xml(xml: &str) -> Result<MigrationResult> {
                             username,
                             password: None,
                             private_key_path: attrs.get("keyFile").map(PathBuf::from),
+                            host_key_fingerprint: None,
                             remote_dir,
                         });
                         warnings.push(

@@ -323,7 +323,11 @@ async fn run_steps_once(
                 });
             }
             WorkflowStep::Rename { template } => {
-                current_name = render_filename_template(template, &current_name, partner_id);
+                current_name = sanitize_output_filename(&render_filename_template(
+                    template,
+                    &current_name,
+                    partner_id,
+                ));
                 logs.push(StepExecutionLog {
                     index: idx,
                     step_type: "rename".into(),
@@ -341,11 +345,12 @@ async fn run_steps_once(
                     destination_dir.clone()
                 };
                 tokio::fs::create_dir_all(&target_dir).await?;
-                let dest_path = target_dir.join(&current_name);
+                let safe_name = sanitize_output_filename(&current_name);
+                let dest_path = target_dir.join(&safe_name);
                 if !overwrite && dest_path.exists() {
                     return Err(anyhow!("destination file already exists: {:?}", dest_path));
                 }
-                tokio::fs::write(&dest_path, &current_bytes).await?;
+                atomic_write_file(&target_dir, &dest_path, &current_bytes).await?;
                 last_output_path = Some(dest_path.clone());
                 logs.push(StepExecutionLog {
                     index: idx,
@@ -360,17 +365,19 @@ async fn run_steps_once(
                 username,
                 password,
                 private_key_path,
+                host_key_fingerprint,
                 remote_dir,
             } => {
+                let safe_name = sanitize_output_filename(&current_name);
                 let remote_path = format!(
                     "{}/{}",
                     remote_dir.trim_end_matches('/'),
-                    current_name
+                    safe_name
                 );
                 if shadow_mode {
                     tokio::fs::create_dir_all(shadow_dir).await?;
-                    let shadow_out = shadow_dir.join(&current_name);
-                    tokio::fs::write(&shadow_out, &current_bytes).await?;
+                    let shadow_out = shadow_dir.join(&safe_name);
+                    atomic_write_file(shadow_dir, &shadow_out, &current_bytes).await?;
                     last_output_path = Some(shadow_out);
                     logs.push(StepExecutionLog {
                         index: idx,
@@ -387,6 +394,7 @@ async fn run_steps_once(
                         username: username.clone(),
                         password: password.clone(),
                         private_key_path: private_key_path.clone(),
+                        host_key_fingerprint: host_key_fingerprint.clone(),
                     };
                     sftp_upload_bytes(&target, &remote_path, &current_bytes).await?;
                     logs.push(StepExecutionLog {
@@ -401,10 +409,11 @@ async fn run_steps_once(
                 partner_id: target_pid,
                 subject,
             } => {
+                let safe_name = sanitize_output_filename(&current_name);
                 if shadow_mode {
                     tokio::fs::create_dir_all(shadow_dir).await?;
-                    let shadow_out = shadow_dir.join(&current_name);
-                    tokio::fs::write(&shadow_out, &current_bytes).await?;
+                    let shadow_out = shadow_dir.join(&safe_name);
+                    atomic_write_file(shadow_dir, &shadow_out, &current_bytes).await?;
                     last_output_path = Some(shadow_out);
                     logs.push(StepExecutionLog {
                         index: idx,
@@ -484,12 +493,47 @@ async fn run_steps_once(
     // In shadow mode, always persist final output artifact even if no terminal copy/push step ran
     if shadow_mode && last_output_path.is_none() {
         tokio::fs::create_dir_all(shadow_dir).await?;
-        let out = shadow_dir.join(&current_name);
-        tokio::fs::write(&out, &current_bytes).await?;
+        let out = shadow_dir.join(sanitize_output_filename(&current_name));
+        atomic_write_file(shadow_dir, &out, &current_bytes).await?;
         last_output_path = Some(out);
     }
 
     Ok((current_name, current_bytes, last_output_path, logs))
+}
+
+async fn atomic_write_file(dir: &Path, dest: &Path, data: &[u8]) -> Result<()> {
+    let tmp = dir.join(format!(".tmp.{}", Uuid::new_v4().simple()));
+    tokio::fs::write(&tmp, data).await?;
+    if let Err(e) = tokio::fs::rename(&tmp, dest).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Strip directory components and unsafe characters so untrusted filenames/templates
+/// can never escape `CopyLocal` or `shadow_dir`.
+pub fn sanitize_output_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("payload.dat");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "payload.dat".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn render_filename_template(template: &str, current: &str, partner: Option<&str>) -> String {

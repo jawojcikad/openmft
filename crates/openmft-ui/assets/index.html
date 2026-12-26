@@ -195,6 +195,14 @@
   </main>
 
   <script>
+    function esc(v) {
+      return String(v == null ? '' : v)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
     function showTab(id, btn) {
       document.querySelectorAll('main > section').forEach(s => s.classList.add('hidden'));
       document.getElementById('tab-' + id).classList.remove('hidden');
@@ -209,7 +217,7 @@
     }
     function statusPill(st) {
       const cls = st === 'ok' ? 'ok' : (st === 'shadow' ? 'warn' : 'err');
-      return `<span class="pill ${cls}">${st}</span>`;
+      return `<span class="pill ${cls}">${esc(st)}</span>`;
     }
     async function refreshAll() {
       const ov = await (await fetch('/api/overview')).json();
@@ -225,7 +233,7 @@
       document.getElementById('m-pw').textContent = `${ov.partners_count} / ${ov.workflows_count}`;
       document.getElementById('m-runs').textContent = `${ov.stats.total_workflow_runs} workflow runs`;
       document.getElementById('m-endpoints').innerHTML =
-        `SFTP: ${ov.endpoints.sftp || 'off'}<br>AS2: ${ov.endpoints.as2 || 'off'}`;
+        `SFTP: ${esc(ov.endpoints.sftp || 'off')}<br>AS2: ${esc(ov.endpoints.as2 || 'off')}`;
       document.getElementById('m-head').textContent = `head: ${ov.stats.head_hash.slice(0,16)}...`;
       await Promise.all([loadAudit(), loadPartners(), loadWorkflows()]);
     }
@@ -234,25 +242,25 @@
       const evs = await (await fetch('/api/audit?limit=50&protocol=' + encodeURIComponent(proto))).json();
       document.getElementById('recent-tbody').innerHTML = evs.slice(0, 12).map(e => `
         <tr>
-          <td class="mono">#${e.seq}</td>
-          <td class="mono">${e.timestamp.slice(0,19).replace('T',' ')}</td>
-          <td class="mono">${e.protocol}</td>
-          <td class="mono">${e.action}</td>
-          <td class="mono">${e.partner_id || '-'}</td>
-          <td class="mono">${e.filename || '-'}</td>
+          <td class="mono">#${esc(e.seq)}</td>
+          <td class="mono">${esc((e.timestamp || '').slice(0,19).replace('T',' '))}</td>
+          <td class="mono">${esc(e.protocol)}</td>
+          <td class="mono">${esc(e.action)}</td>
+          <td class="mono">${esc(e.partner_id || '-')}</td>
+          <td class="mono">${esc(e.filename || '-')}</td>
           <td>${statusPill(e.status)}</td>
-          <td class="mono">${e.entry_hash.slice(0,14)}...</td>
+          <td class="mono">${esc((e.entry_hash || '').slice(0,14))}...</td>
         </tr>`).join('');
       document.getElementById('audit-tbody').innerHTML = evs.map(e => `
         <tr>
-          <td class="mono">#${e.seq}</td>
-          <td class="mono">${e.timestamp.slice(0,19).replace('T',' ')}</td>
-          <td class="mono">${e.protocol}</td>
-          <td class="mono">${e.action}</td>
-          <td class="mono">${e.partner_id || '-'}</td>
-          <td class="mono">${e.filename || '-'}</td>
-          <td class="mono">${fmtBytes(e.bytes || 0)}</td>
-          <td class="mono">${e.mic ? 'MIC:' + e.mic.slice(0,14) : (e.sha256 ? e.sha256.slice(0,14) : '-')}</td>
+          <td class="mono">#${esc(e.seq)}</td>
+          <td class="mono">${esc((e.timestamp || '').slice(0,19).replace('T',' '))}</td>
+          <td class="mono">${esc(e.protocol)}</td>
+          <td class="mono">${esc(e.action)}</td>
+          <td class="mono">${esc(e.partner_id || '-')}</td>
+          <td class="mono">${esc(e.filename || '-')}</td>
+          <td class="mono">${esc(fmtBytes(e.bytes || 0))}</td>
+          <td class="mono">${esc(e.mic ? 'MIC:' + e.mic.slice(0,14) : (e.sha256 ? e.sha256.slice(0,14) : '-'))}</td>
           <td>${statusPill(e.status)}</td>
         </tr>`).join('');
     }
@@ -262,13 +270,13 @@
         let certHtml = '<span class="sub">none</span>';
         if (p.certificate) {
           const cls = p.certificate.expired ? 'err' : (p.certificate.days_until_expiry < 30 ? 'warn' : 'ok');
-          certHtml = `<span class="pill ${cls}">${p.certificate.days_until_expiry}d left</span>`;
+          certHtml = `<span class="pill ${cls}">${esc(p.certificate.days_until_expiry)}d left</span>`;
         }
         return `<tr>
-          <td class="mono">${p.id}</td>
-          <td>${p.name}</td>
-          <td class="mono">${p.as2_id || '-'}<br><span class="sub">${p.as2_url || ''}</span></td>
-          <td class="mono">${p.sftp_username || '-'}</td>
+          <td class="mono">${esc(p.id)}</td>
+          <td>${esc(p.name)}</td>
+          <td class="mono">${esc(p.as2_id || '-')}<br><span class="sub">${esc(p.as2_url || '')}</span></td>
+          <td class="mono">${esc(p.sftp_username || '-')}</td>
           <td class="mono">${p.as2_sign ? 'SIGN ' : ''}${p.as2_encrypt ? 'ENC' : ''}</td>
           <td>${certHtml}</td>
         </tr>`;
@@ -278,19 +286,19 @@
       const data = await (await fetch('/api/workflows')).json();
       document.getElementById('wf-tbody').innerHTML = data.workflows.map(w => `
         <tr>
-          <td class="mono">${w.id}</td>
-          <td>${w.name}</td>
+          <td class="mono">${esc(w.id)}</td>
+          <td>${esc(w.name)}</td>
           <td>${w.shadow_mode ? '<span class="pill warn">SHADOW</span>' : '<span class="pill ok">LIVE</span>'}</td>
-          <td class="mono">${w.trigger.type}</td>
-          <td class="mono">${w.steps.map(s => s.type).join(' -> ')}</td>
+          <td class="mono">${esc(w.trigger.type)}</td>
+          <td class="mono">${esc(w.steps.map(s => s.type).join(' -> '))}</td>
         </tr>`).join('');
       document.getElementById('runs-tbody').innerHTML = data.runs.map(r => `
         <tr>
-          <td class="mono">${r.started_at.slice(0,19).replace('T',' ')}</td>
-          <td class="mono">${r.workflow_id}</td>
+          <td class="mono">${esc((r.started_at || '').slice(0,19).replace('T',' '))}</td>
+          <td class="mono">${esc(r.workflow_id)}</td>
           <td>${statusPill(r.status)}</td>
-          <td class="mono">${r.input_file}</td>
-          <td class="mono">${(r.output_sha256 || '-').slice(0,18)}</td>
+          <td class="mono">${esc(r.input_file)}</td>
+          <td class="mono">${esc((r.output_sha256 || '-').slice(0,18))}</td>
         </tr>`).join('');
     }
     async function verifyChain() {

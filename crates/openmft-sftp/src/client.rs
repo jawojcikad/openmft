@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, anyhow};
 use russh::client;
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::warn;
 
 #[derive(Debug, Clone)]
 pub struct SftpPushTarget {
@@ -14,24 +15,54 @@ pub struct SftpPushTarget {
     pub username: String,
     pub password: Option<String>,
     pub private_key_path: Option<PathBuf>,
+    /// Optional pinned SSH host key fingerprint (e.g. "SHA256:...") to prevent MITM.
+    pub host_key_fingerprint: Option<String>,
 }
 
-struct OpenMftSshClient;
+struct OpenMftSshClient {
+    expected_fingerprint: Option<String>,
+    host: String,
+}
 
 impl client::Handler for OpenMftSshClient {
     type Error = anyhow::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let actual_fp = server_public_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        if let Some(expected) = &self.expected_fingerprint {
+            if actual_fp == *expected {
+                return Ok(true);
+            }
+            warn!(
+                host = %self.host,
+                expected = %expected,
+                actual = %actual_fp,
+                "SSH host key fingerprint mismatch — rejecting possible MITM"
+            );
+            return Ok(false);
+        }
+        warn!(
+            host = %self.host,
+            fingerprint = %actual_fp,
+            "SFTP client connecting without pinned host_key_fingerprint (configure host_key_fingerprint in production)"
+        );
         Ok(true)
     }
 }
 
 async fn connect_sftp(target: &SftpPushTarget) -> Result<SftpSession> {
     let config = Arc::new(client::Config::default());
-    let mut session = client::connect(config, (target.host.as_str(), target.port), OpenMftSshClient)
+    let handler = OpenMftSshClient {
+        expected_fingerprint: target.host_key_fingerprint.clone(),
+        host: format!("{}:{}", target.host, target.port),
+    };
+    let mut session = client::connect(config, (target.host.as_str(), target.port), handler)
         .await
         .with_context(|| format!("SSH connect to {}:{} failed", target.host, target.port))?;
 

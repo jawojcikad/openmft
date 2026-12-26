@@ -2,7 +2,7 @@ use crate::mime;
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -28,8 +28,10 @@ pub struct As2ServerHandle {
 
 pub fn as2_router(state: As2State) -> Router {
     let endpoint = state.config.as2.endpoint_path.clone();
+    let max_bytes = state.config.as2.max_message_bytes;
     Router::new()
         .route(&endpoint, post(handle_as2_inbound))
+        .layer(DefaultBodyLimit::max(max_bytes))
         .with_state(state)
 }
 
@@ -64,8 +66,12 @@ async fn handle_as2_inbound(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let as2_from = header_str(&headers, "as2-from").unwrap_or_default();
-    let as2_to = header_str(&headers, "as2-to").unwrap_or_default();
+    let as2_from = header_str(&headers, "as2-from")
+        .map(|s| s.trim_matches('"').to_string())
+        .unwrap_or_default();
+    let as2_to = header_str(&headers, "as2-to")
+        .map(|s| s.trim_matches('"').to_string())
+        .unwrap_or_default();
     let message_id = header_str(&headers, "message-id")
         .unwrap_or_else(|| format!("<{}@openmft>", uuid::Uuid::new_v4()));
     let content_type = header_str(&headers, "content-type")
@@ -103,6 +109,34 @@ async fn handle_as2_inbound(
 
     if !partner.enabled {
         return (StatusCode::FORBIDDEN, "Trading partner disabled").into_response();
+    }
+
+    // RFC 4130 Replay protection: reject duplicate (partner_id, Message-ID)
+    match state.ledger.claim_as2_message_id(&partner.id, &message_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = state.ledger.record(NewAuditEvent {
+                protocol: "as2".into(),
+                action: "receive".into(),
+                direction: "inbound".into(),
+                partner_id: Some(partner.id.clone()),
+                filename: None,
+                bytes: Some(body.len() as u64),
+                sha256: Some(sha256_hex(&body)),
+                mic: None,
+                mdn_status: Some("failed/duplicate-message-id".into()),
+                status: "rejected".into(),
+                detail: serde_json::json!({"message_id": message_id, "reason": "duplicate Message-ID replay rejected"}),
+            });
+            return (StatusCode::CONFLICT, "Duplicate AS2 Message-ID rejected").into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("replay check failed: {e}"),
+            )
+                .into_response();
+        }
     }
 
     // Load local cert/key if present
@@ -262,10 +296,23 @@ async fn handle_as2_inbound(
     if let Err(e) = tokio::fs::create_dir_all(&partner_inbox).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("inbox mkdir: {e}")).into_response();
     }
-    let out_path = partner_inbox.join(&safe_fname);
-    if let Err(e) = tokio::fs::write(&out_path, &payload_bytes).await {
+    // Avoid silently overwriting an existing file with the same name, and write atomically
+    let mut out_path = partner_inbox.join(&safe_fname);
+    let mut stored_fname = safe_fname.clone();
+    if out_path.exists() {
+        let unique = format!("{}_{}", Utc::now().format("%Y%m%d_%H%M%S_%3f"), &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        stored_fname = format!("{unique}_{safe_fname}");
+        out_path = partner_inbox.join(&stored_fname);
+    }
+    let tmp_path = partner_inbox.join(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
+    if let Err(e) = tokio::fs::write(&tmp_path, &payload_bytes).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, format!("inbox write: {e}")).into_response();
     }
+    if let Err(e) = tokio::fs::rename(&tmp_path, &out_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("inbox atomic rename: {e}")).into_response();
+    }
+    let safe_fname = stored_fname;
 
     let disposition = "automatic-action/MDN-sent-automatically; processed";
     let sign_pair = if wants_signed_mdn {

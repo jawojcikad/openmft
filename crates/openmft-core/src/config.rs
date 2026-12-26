@@ -157,6 +157,13 @@ pub struct As2Config {
     pub require_signature: bool,
     #[serde(default)]
     pub require_encryption: bool,
+    /// Maximum accepted AS2 request body size in bytes (default: 64 MiB)
+    #[serde(default = "default_as2_max_bytes")]
+    pub max_message_bytes: usize,
+}
+
+fn default_as2_max_bytes() -> usize {
+    64 * 1024 * 1024
 }
 
 fn default_as2_addr() -> String {
@@ -190,6 +197,7 @@ impl Default for As2Config {
             inbox_dir: default_as2_inbox(),
             require_signature: false,
             require_encryption: false,
+            max_message_bytes: default_as2_max_bytes(),
         }
     }
 }
@@ -388,6 +396,9 @@ pub enum WorkflowStep {
         password: Option<String>,
         #[serde(default)]
         private_key_path: Option<PathBuf>,
+        /// Optional pinned SSH host key fingerprint (e.g., "SHA256:...") to prevent MITM
+        #[serde(default)]
+        host_key_fingerprint: Option<String>,
         remote_dir: String,
     },
     As2Send {

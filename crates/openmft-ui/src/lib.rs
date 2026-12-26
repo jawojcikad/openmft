@@ -1,16 +1,17 @@
 use anyhow::{Context, Result};
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use openmft_core::{AuditLedger, OpenMftConfig};
+use openmft_core::{AuditLedger, ChainVerificationReport, OpenMftConfig};
 use openmft_crypto::x509_ops::{self, CertificateInfo};
 use openmft_migrate::LegacyVendor;
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -22,11 +23,51 @@ struct Assets;
 pub struct UiState {
     pub config: Arc<OpenMftConfig>,
     pub ledger: AuditLedger,
+    pub last_chain_report: Arc<RwLock<ChainVerificationReport>>,
+}
+
+impl UiState {
+    pub fn new(config: Arc<OpenMftConfig>, ledger: AuditLedger) -> Self {
+        let initial_report = ledger.verify_chain().unwrap_or(ChainVerificationReport {
+            valid: false,
+            total_events: 0,
+            first_broken_seq: None,
+            reason: Some("initial verification failed".into()),
+            head_hash: String::new(),
+            verified_at: chrono::Utc::now().to_rfc3339(),
+        });
+        Self {
+            config,
+            ledger,
+            last_chain_report: Arc::new(RwLock::new(initial_report)),
+        }
+    }
 }
 
 pub struct UiServerHandle {
     pub local_addr: SocketAddr,
     pub task: tokio::task::JoinHandle<()>,
+}
+
+async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+        ),
+    );
+    resp
 }
 
 pub fn ui_router(state: UiState) -> Router {
@@ -40,6 +81,7 @@ pub fn ui_router(state: UiState) -> Router {
         .route("/api/workflows", get(api_workflows))
         .route("/api/migrate", post(api_migrate))
         .route("/api/edi/inspect", post(api_edi_inspect))
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
 
@@ -53,7 +95,7 @@ pub async fn start_ui_server(
     let local_addr = listener.local_addr()?;
     info!(%local_addr, "OpenMFT Web Ops Console listening");
 
-    let app = ui_router(UiState { config, ledger });
+    let app = ui_router(UiState::new(config, ledger));
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             warn!("UI server exited: {e}");
@@ -61,6 +103,17 @@ pub async fn start_ui_server(
     });
 
     Ok(UiServerHandle { local_addr, task })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn check_auth(state: &UiState, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -71,7 +124,9 @@ fn check_auth(state: &UiState, headers: &HeaderMap) -> Result<(), StatusCode> {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
-    if provided == Some(expected.as_str()) {
+    if let Some(tok) = provided
+        && constant_time_eq(tok.as_bytes(), expected.as_bytes())
+    {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
@@ -101,10 +156,19 @@ async fn api_overview(State(state): State<UiState>, headers: HeaderMap) -> Respo
         Ok(s) => s,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let chain = match state.ledger.verify_chain() {
-        Ok(c) => c,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    // O(1) cached chain verification report to avoid O(N) full-table scan on every poll
+    let chain = state
+        .last_chain_report
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ChainVerificationReport {
+            valid: false,
+            total_events: 0,
+            first_broken_seq: None,
+            reason: Some("lock poisoned".into()),
+            head_hash: String::new(),
+            verified_at: chrono::Utc::now().to_rfc3339(),
+        });
 
     Json(serde_json::json!({
         "product": "OpenMFT",
@@ -153,7 +217,12 @@ async fn api_audit_verify(State(state): State<UiState>, headers: HeaderMap) -> R
         return code.into_response();
     }
     match state.ledger.verify_chain() {
-        Ok(report) => Json(report).into_response(),
+        Ok(report) => {
+            if let Ok(mut guard) = state.last_chain_report.write() {
+                *guard = report.clone();
+            }
+            Json(report).into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

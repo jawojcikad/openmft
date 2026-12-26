@@ -32,7 +32,7 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
     let mut in_hosts = false;
     let mut current_task_name: Option<String> = None;
     let mut current_task_enabled = true;
-    let mut current_trigger: Option<WorkflowTrigger> = None;
+    let mut pending_source: Option<(String, String, String, Option<String>)> = None;
     let mut current_steps: Vec<WorkflowStep> = Vec::new();
     let mut pending_cron: Option<String> = None;
 
@@ -129,7 +129,7 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
                         current_task_name =
                             Some(attrs.get("Name").cloned().unwrap_or_else(|| "moveit_task".into()));
                         current_task_enabled = attrs.get("Active").map(|v| v != "0").unwrap_or(true);
-                        current_trigger = None;
+                        pending_source = None;
                         current_steps.clear();
                         pending_cron = None;
                     }
@@ -154,39 +154,18 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
                         total_elements += 1;
                         let stype = attrs
                             .get("Type")
-                            .map(|s| s.as_str())
-                            .unwrap_or("FileSystem");
+                            .cloned()
+                            .unwrap_or_else(|| "FileSystem".into());
                         let path = attrs.get("Path").cloned().unwrap_or_else(|| "./inbound".into());
                         let mask = attrs
                             .get("FileMask")
                             .cloned()
                             .unwrap_or_else(|| "*".into());
-                        let host_ref = attrs.get("HostID").and_then(|id| hosts.get(id));
-
-                        current_trigger = Some(match stype {
-                            "AS2" => WorkflowTrigger::As2Receive {
-                                partner_id: host_ref.map(|h| h.id.clone()),
-                            },
-                            "SFTP" | "SSHFTP" => WorkflowTrigger::SftpUpload {
-                                partner_id: host_ref.map(|h| h.id.clone()),
-                                path_pattern: mask,
-                            },
-                            _ => {
-                                if let Some(cron) = pending_cron.clone() {
-                                    WorkflowTrigger::Schedule {
-                                        cron,
-                                        calendar: Some("eu_business_days".into()),
-                                        source_dir: PathBuf::from(path),
-                                        pattern: mask,
-                                    }
-                                } else {
-                                    WorkflowTrigger::FolderWatch {
-                                        path: PathBuf::from(path),
-                                        pattern: mask,
-                                    }
-                                }
-                            }
-                        });
+                        let host_slug = attrs
+                            .get("HostID")
+                            .and_then(|id| hosts.get(id))
+                            .map(|h| h.id.clone());
+                        pending_source = Some((stype, path, mask, host_slug));
                     }
                     "Process" if current_task_name.is_some() => {
                         total_elements += 1;
@@ -272,6 +251,7 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
                                     username,
                                     password: None,
                                     private_key_path: None,
+                                    host_key_fingerprint: None,
                                     remote_dir: attrs
                                         .get("Path")
                                         .cloned()
@@ -308,12 +288,39 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
                 } else if tag == "Task"
                     && let Some(name) = current_task_name.take()
                 {
+                    let trigger = match pending_source.take() {
+                        Some((stype, path, mask, host_slug)) => match stype.as_str() {
+                            "AS2" => WorkflowTrigger::As2Receive {
+                                partner_id: host_slug,
+                            },
+                            "SFTP" | "SSHFTP" => WorkflowTrigger::SftpUpload {
+                                partner_id: host_slug,
+                                path_pattern: mask,
+                            },
+                            _ => {
+                                if let Some(cron) = pending_cron.take() {
+                                    WorkflowTrigger::Schedule {
+                                        cron,
+                                        calendar: Some("eu_business_days".into()),
+                                        source_dir: PathBuf::from(path),
+                                        pattern: mask,
+                                    }
+                                } else {
+                                    WorkflowTrigger::FolderWatch {
+                                        path: PathBuf::from(path),
+                                        pattern: mask,
+                                    }
+                                }
+                            }
+                        },
+                        None => WorkflowTrigger::Manual,
+                    };
                     workflows.push(WorkflowConfig {
                         id: slugify(&name),
                         name,
                         enabled: current_task_enabled,
                         shadow_mode: true,
-                        trigger: current_trigger.take().unwrap_or(WorkflowTrigger::Manual),
+                        trigger,
                         steps: std::mem::take(&mut current_steps),
                         retry: RetryPolicy::default(),
                     });

@@ -1,5 +1,6 @@
-use aes::{Aes128, Aes256};
+use aes::{Aes128, Aes192, Aes256};
 use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, Utc};
 use cipher::block_padding::Pkcs7;
 use cipher::{BlockModeDecrypt, KeyIvInit};
 use cms::builder::{
@@ -10,6 +11,7 @@ use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
 use cms::content_info::ContentInfo;
 use cms::enveloped_data::{EnvelopedData, RecipientIdentifier, RecipientInfo};
 use cms::signed_data::{EncapsulatedContentInfo, SignedData, SignerIdentifier};
+use const_oid::ObjectIdentifier;
 use const_oid::db::rfc5911;
 use const_oid::db::rfc5912;
 use der::asn1::OctetString;
@@ -17,17 +19,17 @@ use der::{Decode, Encode};
 use rsa::pkcs1v15::{self, Signature, VerifyingKey};
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Encrypt, PrivateKey, PublicKey};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use signature::Verifier;
 use spki::AlgorithmIdentifierOwned;
 use x509_cert::Certificate;
+use zeroize::Zeroizing;
 
-const OID_AES_128_CBC: const_oid::ObjectIdentifier =
-    const_oid::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.2");
-const OID_AES_256_CBC: const_oid::ObjectIdentifier =
-    const_oid::ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.42");
-const OID_MESSAGE_DIGEST: const_oid::ObjectIdentifier =
-    const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
+const OID_AES_128_CBC: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.2");
+const OID_AES_192_CBC: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.22");
+const OID_AES_256_CBC: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.42");
+const OID_CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
+const OID_MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
 
 /// Create a detached RFC 5652 CMS SignedData (DER) over `payload`, suitable for AS2 `multipart/signed`.
 pub fn cms_sign_detached(
@@ -73,12 +75,28 @@ pub fn cms_sign_detached(
         .map_err(|e| anyhow!("CMS SignedData DER encode: {e}"))
 }
 
+fn ensure_cert_valid_now(cert: &Certificate) -> Result<()> {
+    let tbs = cert.tbs_certificate();
+    let nb: DateTime<Utc> = tbs.validity().not_before.to_system_time().into();
+    let na: DateTime<Utc> = tbs.validity().not_after.to_system_time().into();
+    let now = Utc::now();
+    if now < nb {
+        return Err(anyhow!("X.509 certificate is not yet valid (not_before={nb})"));
+    }
+    if now > na {
+        return Err(anyhow!("X.509 certificate is expired (not_after={na})"));
+    }
+    Ok(())
+}
+
 /// Verify a detached RFC 5652 CMS SignedData (DER) against `payload` and the expected signer certificate.
 pub fn cms_verify_detached(
     payload: &[u8],
     signature_der: &[u8],
     expected_cert: &Certificate,
 ) -> Result<()> {
+    ensure_cert_valid_now(expected_cert)?;
+
     let content_info =
         ContentInfo::from_der(signature_der).map_err(|e| anyhow!("parse CMS ContentInfo: {e}"))?;
     if content_info.content_type != rfc5911::ID_SIGNED_DATA {
@@ -102,16 +120,27 @@ pub fn cms_verify_detached(
         .next()
         .ok_or_else(|| anyhow!("CMS SignedData contains no SignerInfo"))?;
 
+    let digest_oid = signer_info.digest_alg.oid;
+    let computed_digest: Vec<u8> = if digest_oid == rfc5912::ID_SHA_256 {
+        Sha256::digest(payload).to_vec()
+    } else if digest_oid == rfc5912::ID_SHA_384 {
+        Sha384::digest(payload).to_vec()
+    } else if digest_oid == rfc5912::ID_SHA_512 {
+        Sha512::digest(payload).to_vec()
+    } else {
+        return Err(anyhow!(
+            "rejected unsupported or weak CMS digest algorithm OID: {digest_oid} (SHA-256/384/512 required)"
+        ));
+    };
+
     let rsa_pub = extract_rsa_public_key(expected_cert)?;
-    let verifying_key = VerifyingKey::<Sha256>::new(rsa_pub);
     let sig = Signature::try_from(signer_info.signature.as_bytes())
         .map_err(|e| anyhow!("invalid RSA signature bytes: {e}"))?;
 
-    let computed_digest = Sha256::digest(payload);
-
-    if let Some(signed_attrs) = &signer_info.signed_attrs {
-        // 1. Verify messageDigest attribute matches SHA-256(payload)
+    let signed_bytes = if let Some(signed_attrs) = &signer_info.signed_attrs {
+        // 1. Verify messageDigest and contentType attributes per RFC 5652 §11.1–11.2
         let mut digest_matched = false;
+        let mut content_type_matched = false;
         for attr in signed_attrs.iter() {
             if attr.oid == OID_MESSAGE_DIGEST
                 && let Some(val) = attr.values.iter().next()
@@ -121,10 +150,23 @@ pub fn cms_verify_detached(
                 if os.as_bytes() == computed_digest.as_slice() {
                     digest_matched = true;
                 }
+            } else if attr.oid == OID_CONTENT_TYPE
+                && let Some(val) = attr.values.iter().next()
+            {
+                let oid = ObjectIdentifier::from_der(&val.to_der().map_err(|e| anyhow!("{e}"))?)
+                    .map_err(|e| anyhow!("parse contentType OID: {e}"))?;
+                if oid == signed_data.encap_content_info.econtent_type {
+                    content_type_matched = true;
+                }
             }
         }
         if !digest_matched {
             return Err(anyhow!("CMS messageDigest attribute does not match payload"));
+        }
+        if !content_type_matched {
+            return Err(anyhow!(
+                "CMS contentType signed attribute missing or mismatched"
+            ));
         }
 
         // 2. Per RFC 5652 §5.4, encode SignedAttributes with EXPLICIT SET OF tag (0x31)
@@ -134,13 +176,23 @@ pub fn cms_verify_detached(
         if !attrs_der.is_empty() {
             attrs_der[0] = 0x31; // SET OF
         }
-        verifying_key
-            .verify(&attrs_der, &sig)
-            .map_err(|e| anyhow!("CMS RSA signature verification failed: {e}"))?;
+        attrs_der
     } else {
-        verifying_key
-            .verify(payload, &sig)
-            .map_err(|e| anyhow!("CMS direct signature verification failed: {e}"))?;
+        payload.to_vec()
+    };
+
+    if digest_oid == rfc5912::ID_SHA_256 {
+        VerifyingKey::<Sha256>::new(rsa_pub)
+            .verify(&signed_bytes, &sig)
+            .map_err(|e| anyhow!("CMS RSA-SHA256 signature verification failed: {e}"))?;
+    } else if digest_oid == rfc5912::ID_SHA_384 {
+        VerifyingKey::<Sha384>::new(rsa_pub)
+            .verify(&signed_bytes, &sig)
+            .map_err(|e| anyhow!("CMS RSA-SHA384 signature verification failed: {e}"))?;
+    } else {
+        VerifyingKey::<Sha512>::new(rsa_pub)
+            .verify(&signed_bytes, &sig)
+            .map_err(|e| anyhow!("CMS RSA-SHA512 signature verification failed: {e}"))?;
     }
 
     Ok(())
@@ -148,6 +200,7 @@ pub fn cms_verify_detached(
 
 /// Encrypt `plaintext` into RFC 5652 CMS EnvelopedData (DER) using AES-256-CBC + RSA PKCS#1 v1.5 key transport.
 pub fn cms_encrypt(plaintext: &[u8], recipient_cert: &Certificate) -> Result<Vec<u8>> {
+    ensure_cert_valid_now(recipient_cert)?;
     let rsa_pub = extract_rsa_public_key(recipient_cert)?;
     let rid = RecipientIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
         issuer: recipient_cert.tbs_certificate().issuer().clone(),
@@ -206,18 +259,19 @@ pub fn cms_decrypt(enveloped_der: &[u8], recipient_key: &PrivateKey) -> Result<V
     let enveloped =
         EnvelopedData::from_der(&env_der).map_err(|e| anyhow!("parse EnvelopedData: {e}"))?;
 
-    // Decrypt Content Encryption Key (CEK) from matching KTRI recipient info
-    let mut cek: Option<Vec<u8>> = None;
+    // Decrypt Content Encryption Key (CEK) from matching KTRI recipient info (zeroized on drop)
+    let mut cek: Option<Zeroizing<Vec<u8>>> = None;
     for ri in enveloped.recip_infos.0.iter() {
         if let RecipientInfo::Ktri(ktri) = ri
             && let Ok(decrypted_key) =
                 recipient_key.decrypt(Pkcs1v15Encrypt, ktri.enc_key.as_bytes())
         {
-            cek = Some(decrypted_key);
+            cek = Some(Zeroizing::new(decrypted_key));
             break;
         }
     }
-    let cek = cek.ok_or_else(|| anyhow!("no RecipientInfo could be decrypted with provided RSA key"))?;
+    let cek =
+        cek.ok_or_else(|| anyhow!("no RecipientInfo could be decrypted with provided RSA key"))?;
 
     let enc_info = &enveloped.encrypted_content;
     let ciphertext = enc_info
@@ -249,6 +303,16 @@ pub fn cms_decrypt(enveloped_der: &[u8], recipient_key: &PrivateKey) -> Result<V
         let pt = dec
             .decrypt_padded::<Pkcs7>(&mut buf)
             .map_err(|e| anyhow!("AES-256-CBC decrypt/unpad failed: {e}"))?;
+        Ok(pt.to_vec())
+    } else if alg_oid == OID_AES_192_CBC {
+        if cek.len() != 24 {
+            return Err(anyhow!("expected 24-byte AES-192 CEK, got {}", cek.len()));
+        }
+        let dec = cbc::Decryptor::<Aes192>::new_from_slices(&cek, iv)
+            .context("AES-192-CBC init failed")?;
+        let pt = dec
+            .decrypt_padded::<Pkcs7>(&mut buf)
+            .map_err(|e| anyhow!("AES-192-CBC decrypt/unpad failed: {e}"))?;
         Ok(pt.to_vec())
     } else if alg_oid == OID_AES_128_CBC {
         if cek.len() != 16 {

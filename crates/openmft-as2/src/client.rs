@@ -143,6 +143,28 @@ pub async fn send_as2_message(
     let parsed_mdn = mime::parse_mdn(&resp_ct, &resp_body, partner_cert.as_ref())?;
     let mic_matched = parsed_mdn.received_mic.as_deref() == Some(expected_mic.as_str());
 
+    if !parsed_mdn.is_processed {
+        if let Some(l) = ledger {
+            let _ = l.record(NewAuditEvent {
+                protocol: "as2".into(),
+                action: "send".into(),
+                direction: "outbound".into(),
+                partner_id: Some(partner.id.clone()),
+                filename: Some(req.filename),
+                bytes: Some(req.payload.len() as u64),
+                sha256: Some(payload_sha256),
+                mic: Some(expected_mic),
+                mdn_status: Some(parsed_mdn.disposition.clone()),
+                status: "failed".into(),
+                detail: serde_json::json!({"message_id": message_id, "reason": "partner returned negative MDN"}),
+            });
+        }
+        return Err(anyhow!(
+            "AS2 partner returned non-processed MDN disposition: {}",
+            parsed_mdn.disposition
+        ));
+    }
+
     if partner.as2_request_signed_mdn && !parsed_mdn.signature_verified {
         return Err(anyhow!("requested signed MDN, but partner returned unsigned MDN"));
     }

@@ -49,13 +49,10 @@ pub fn extract_payload_from_mime_entity(entity: &[u8]) -> Result<(Vec<u8>, Optio
             is_base64 = true;
         }
         if lower.starts_with("content-disposition:")
-            && let Some(idx) = line.find("filename=")
+            && let Some(name) = extract_param(line, "filename")
+            && !name.is_empty()
         {
-            let rest = &line[idx + 9..];
-            let name = rest.trim().trim_matches('"').trim_matches('\'').to_string();
-            if !name.is_empty() {
-                filename = Some(name);
-            }
+            filename = Some(name);
         }
     }
 
@@ -160,25 +157,55 @@ pub struct ParsedMdn {
     pub received_mic: Option<String>,
     pub original_message_id: Option<String>,
     pub signature_verified: bool,
+    pub is_processed: bool,
 }
 
 /// Parse (and optionally verify CMS signature of) an incoming RFC 4130 MDN response.
+/// Strictly extracts the `message/disposition-notification` MIME part (ignoring human text part).
 pub fn parse_mdn(
     content_type: &str,
     body: &[u8],
     partner_cert: Option<&Certificate>,
 ) -> Result<ParsedMdn> {
     let ct_lower = content_type.to_ascii_lowercase();
-    let (report_bytes, sig_verified) = if ct_lower.contains("multipart/signed") {
+    let (report_ct, report_body, sig_verified) = if ct_lower.contains("multipart/signed") {
         let cert = partner_cert
             .ok_or_else(|| anyhow!("received signed MDN but no partner certificate configured"))?;
         let inner_entity = parse_and_verify_multipart_signed(content_type, body, cert)?;
-        (inner_entity, true)
+        if let Some((hdrs, b)) = split_headers_body(&inner_entity) {
+            let hdr_str = String::from_utf8_lossy(hdrs);
+            let inner_ct = hdr_str
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
+                .map(|l| l[13..].trim().to_string())
+                .unwrap_or_default();
+            (inner_ct, b.to_vec(), true)
+        } else {
+            (String::new(), inner_entity, true)
+        }
     } else {
-        (body.to_vec(), false)
+        (content_type.to_string(), body.to_vec(), false)
     };
 
-    let text = String::from_utf8_lossy(&report_bytes);
+    // Locate the machine-readable `message/disposition-notification` part if multipart/report
+    let notification_bytes = if let Some(boundary) = extract_param(&report_ct, "boundary") {
+        let parts = split_multipart_parts(&report_body, &boundary)?;
+        let mut found = None;
+        for part in parts {
+            if let Some((hdrs, pbody)) = split_headers_body(&part) {
+                let hdr_lower = String::from_utf8_lossy(hdrs).to_ascii_lowercase();
+                if hdr_lower.contains("message/disposition-notification") {
+                    found = Some(pbody.to_vec());
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| anyhow!("MDN multipart/report missing message/disposition-notification part"))?
+    } else {
+        report_body
+    };
+
+    let text = String::from_utf8_lossy(&notification_bytes);
     let mut disposition = String::new();
     let mut received_mic = None;
     let mut original_message_id = None;
@@ -200,11 +227,17 @@ pub fn parse_mdn(
         return Err(anyhow!("MDN response missing Disposition header"));
     }
 
+    let disp_lower = disposition.to_ascii_lowercase();
+    let is_processed = disp_lower.contains("processed")
+        && !disp_lower.contains("failed")
+        && !disp_lower.contains("error");
+
     Ok(ParsedMdn {
         disposition,
         received_mic,
         original_message_id,
         signature_verified: sig_verified,
+        is_processed,
     })
 }
 

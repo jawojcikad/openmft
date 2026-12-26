@@ -122,8 +122,25 @@ async fn e2e_sftp_chroot_auth_and_pgp_workflow() {
         username: "acme_user".into(),
         password: Some("wrong-password".into()),
         private_key_path: None,
+        host_key_fingerprint: None,
     };
     assert!(sftp_upload_bytes(&bad_target, "/inv.edi", SAMPLE_EDIFACT).await.is_err());
+
+    // 1b. Wrong pinned SSH host key fingerprint must reject connection (MITM protection)
+    let mitm_target = SftpPushTarget {
+        host: "127.0.0.1".into(),
+        port: sftp_srv.local_addr.port(),
+        username: "acme_user".into(),
+        password: Some("UltraSafePass!2026".into()),
+        private_key_path: None,
+        host_key_fingerprint: Some("SHA256:DEFINITELY_WRONG_HOST_FINGERPRINT".into()),
+    };
+    assert!(
+        sftp_upload_bytes(&mitm_target, "/mitm.edi", SAMPLE_EDIFACT)
+            .await
+            .is_err(),
+        "SFTP client must reject mismatched SSH host key fingerprint"
+    );
 
     // 2. Valid upload + traversal attempt must stay strictly inside acme_jail
     let good_target = SftpPushTarget {
@@ -132,10 +149,27 @@ async fn e2e_sftp_chroot_auth_and_pgp_workflow() {
         username: "acme_user".into(),
         password: Some("UltraSafePass!2026".into()),
         private_key_path: None,
+        host_key_fingerprint: None,
     };
     sftp_upload_bytes(&good_target, "/../../../invoice_42.edi", SAMPLE_EDIFACT)
         .await
         .unwrap();
+
+    // 2b. Symlink inside jail pointing outside must be blocked even through deep non-existent subdirs
+    #[cfg(unix)]
+    {
+        let escape_dir = root.join("outside_secret");
+        std::fs::create_dir_all(&escape_dir).unwrap();
+        let symlink_path = root.join("sftp_root/acme_jail/escape_link");
+        std::os::unix::fs::symlink(&escape_dir, &symlink_path).unwrap();
+        assert!(
+            sftp_upload_bytes(&good_target, "/escape_link/deep/pwn.txt", b"pwned")
+                .await
+                .is_err(),
+            "SFTP server must reject writes through a symlink escaping chroot"
+        );
+        assert!(!escape_dir.join("deep/pwn.txt").exists());
+    }
 
     // File must be jailed inside sftp_root/acme_jail/invoice_42.edi (NOT escaped!)
     assert!(root.join("sftp_root/acme_jail/invoice_42.edi").exists());
@@ -276,10 +310,117 @@ async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
 
     let saved = std::fs::read(root.join("hub_inbox/sender_corp/po_77.x12")).unwrap();
     assert_eq!(saved, SAMPLE_X12_850);
+
+    // Second distinct message with the SAME filename must NOT silently overwrite po_77.x12
+    let outcome2 = send_as2_message(
+        &sender_cfg,
+        &hub_as_partner,
+        As2SendRequest {
+            filename: "po_77.x12".into(),
+            content_type: "application/edi-x12".into(),
+            payload: SAMPLE_EDIFACT.to_vec(),
+            subject: Some("Second file same name".into()),
+        },
+        Some(&sender_ledger),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome2.http_status, 200);
+    // Original po_77.x12 is intact AND a second unique file exists in inbox
+    assert_eq!(
+        std::fs::read(root.join("hub_inbox/sender_corp/po_77.x12")).unwrap(),
+        SAMPLE_X12_850
+    );
+    let inbox_count = std::fs::read_dir(root.join("hub_inbox/sender_corp"))
+        .unwrap()
+        .count();
+    assert_eq!(inbox_count, 2, "duplicate filename must not overwrite earlier file");
+
+    // Replaying an identical Message-ID must be rejected with 409 Conflict
+    let replay_http = reqwest::Client::new();
+    let replay_resp = replay_http
+        .post(format!("http://{}/as2", as2_srv.local_addr))
+        .header("AS2-Version", "1.2")
+        .header("AS2-From", "\"SENDER_PARTNER\"")
+        .header("AS2-To", "\"OPENMFT_HUB\"")
+        .header("Message-ID", &outcome.message_id)
+        .header("Content-Type", "application/edi-x12")
+        .body(SAMPLE_X12_850.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_resp.status().as_u16(),
+        409,
+        "replayed AS2 Message-ID must be rejected with 409 Conflict"
+    );
+
     assert!(hub_ledger.verify_chain().unwrap().valid);
     assert!(sender_ledger.verify_chain().unwrap().valid);
 
     as2_srv.task.abort();
+}
+
+#[test]
+fn audit_regressions_mime_mdn_rename_and_moveit_ordering() {
+    // 1. Content-Disposition filename extraction with extra params & uppercase key
+    let mime_entity = b"Content-Type: application/edi-x12\r\nContent-Disposition: attachment; FILENAME=\"order_99.x12\"; size=12\r\n\r\nhello-world";
+    let (body, fname) = openmft_as2::mime::extract_payload_from_mime_entity(mime_entity).unwrap();
+    assert_eq!(body, b"hello-world");
+    assert_eq!(fname.as_deref(), Some("order_99.x12"));
+
+    // 2. MDN parser must strictly read Part 2 (message/disposition-notification), ignoring Part 1 text
+    let spoofed_mdn = concat!(
+        "--b1\r\nContent-Type: text/plain\r\n\r\nDisposition: automatic-action/MDN-sent-automatically; processed\r\n",
+        "--b1\r\nContent-Type: message/disposition-notification\r\n\r\n",
+        "Reporting-UA: LegacyMFT\r\n",
+        "Disposition: automatic-action/MDN-sent-automatically; failed/Failure: integrity-check-failed\r\n",
+        "--b1--\r\n"
+    );
+    let parsed = openmft_as2::mime::parse_mdn(
+        "multipart/report; report-type=disposition-notification; boundary=\"b1\"",
+        spoofed_mdn.as_bytes(),
+        None,
+    )
+    .unwrap();
+    assert!(!parsed.is_processed, "failed MDN must not be marked processed");
+
+    // 3. Rename / CopyLocal filename sanitization blocks directory traversal
+    assert_eq!(
+        openmft_workflow::engine::sanitize_output_filename("../../etc/cron.d/evil"),
+        "evil"
+    );
+    assert_eq!(
+        openmft_workflow::engine::sanitize_output_filename("..."),
+        "payload.dat"
+    );
+
+    // 4. 5-field cron normalization
+    assert_eq!(
+        openmft_workflow::runner::normalize_cron_expr("30 17 * * MON-FRI"),
+        "0 30 17 * * MON-FRI"
+    );
+
+    // 5. MOVEit XML where <Schedules> appears AFTER <Source> must still preserve Schedule trigger
+    let xml_after = r#"
+    <Settings>
+      <Tasks>
+        <Task Name="Late Schedule Task" Active="1">
+          <Source Type="FileSystem" Path="/erp/out" FileMask="*.edi"/>
+          <Schedules><Schedule StartTime="08:15"/></Schedules>
+          <Destination Type="FileSystem" Path="/erp/archive"/>
+        </Task>
+      </Tasks>
+    </Settings>
+    "#;
+    let mig = migrate_xml(LegacyVendor::MoveIt, xml_after).unwrap();
+    assert!(
+        matches!(
+            mig.config.workflows[0].trigger,
+            WorkflowTrigger::Schedule { .. }
+        ),
+        "MOVEit <Schedules> after <Source> must still produce Schedule trigger"
+    );
 }
 
 #[test]
@@ -491,20 +632,41 @@ async fn e2e_migrate_shadow_diff_and_embedded_ui_api() {
     // Production destination must NOT have been touched during Shadow Mode!
     assert!(!root.join("prod_never_touched").exists());
 
-    // 2. Boot embedded Web Ops UI and verify API endpoints + tamper detection
+    // 2. Boot embedded Web Ops UI (with Bearer token auth) and verify security headers + API + tamper detection
     let mut ui_cfg = migrated.config;
     ui_cfg.ui.listen_addr = "127.0.0.1:0".into();
+    ui_cfg.ui.api_token = Some("super-secret-ops-token".into());
     let ui_srv = start_ui_server(Arc::new(ui_cfg), ledger.clone())
         .await
         .unwrap();
     let base = format!("http://{}", ui_srv.local_addr);
     let http = reqwest::Client::new();
 
-    let index_html = http.get(&base).send().await.unwrap().text().await.unwrap();
+    let index_resp = http.get(&base).send().await.unwrap();
+    assert_eq!(
+        index_resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        index_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(index_resp.headers().contains_key("content-security-policy"));
+    let index_html = index_resp.text().await.unwrap();
     assert!(index_html.contains("OpenMFT"));
+    assert!(index_html.contains("function esc("));
 
+    // Unauthenticated API call must be rejected with 401
+    let unauth = http.get(format!("{base}/api/overview")).send().await.unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    let auth_hdr = "Bearer super-secret-ops-token";
     let overview: serde_json::Value = http
         .get(format!("{base}/api/overview"))
+        .header("Authorization", auth_hdr)
         .send()
         .await
         .unwrap()
@@ -516,6 +678,7 @@ async fn e2e_migrate_shadow_diff_and_embedded_ui_api() {
 
     let mig_resp: serde_json::Value = http
         .post(format!("{base}/api/migrate"))
+        .header("Authorization", auth_hdr)
         .json(&serde_json::json!({
             "vendor": "move_it",
             "xml": "<Settings><Hosts><AS2 ID='1' Name='Retail' PartnerName='RET_AS2' URL='https://as2.ret.eu'/></Hosts><Tasks><Task Name='Orders'><Source Type='AS2' HostID='1'/><Destination Type='FileSystem' Path='/in'/></Task></Tasks></Settings>"
@@ -530,6 +693,7 @@ async fn e2e_migrate_shadow_diff_and_embedded_ui_api() {
 
     let compliance: serde_json::Value = http
         .get(format!("{base}/api/compliance/export"))
+        .header("Authorization", auth_hdr)
         .send()
         .await
         .unwrap()
@@ -544,6 +708,7 @@ async fn e2e_migrate_shadow_diff_and_embedded_ui_api() {
         .unwrap();
     let verify_after: serde_json::Value = http
         .post(format!("{base}/api/audit/verify"))
+        .header("Authorization", auth_hdr)
         .send()
         .await
         .unwrap()

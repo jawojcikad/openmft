@@ -65,8 +65,16 @@ fn inspect_edifact(text: &str) -> EdiInspection {
     let mut release_char = '?';
     let mut segment_term = '\'';
 
+    let body_owned: String;
     let body = if text.starts_with("UNA") {
-        let chars: Vec<char> = text.chars().take(9).collect();
+        let mut char_indices = text.char_indices();
+        let mut chars = Vec::with_capacity(9);
+        let mut byte_after_9 = text.len();
+        for _ in 0..9 {
+            if let Some((_, ch)) = char_indices.next() {
+                chars.push(ch);
+            }
+        }
         if chars.len() < 9 {
             return EdiInspection {
                 standard: EdiStandard::Edifact,
@@ -80,11 +88,15 @@ fn inspect_edifact(text: &str) -> EdiInspection {
                 errors: vec!["truncated UNA service string advice".into()],
             };
         }
+        if let Some((idx, _)) = char_indices.next() {
+            byte_after_9 = idx;
+        }
         component_sep = chars[3];
         element_sep = chars[4];
         release_char = chars[6];
         segment_term = chars[8];
-        &text[9..]
+        body_owned = text[byte_after_9..].to_string();
+        body_owned.as_str()
     } else {
         text
     };
@@ -422,6 +434,14 @@ mod tests {
         let res = inspect_edi(bad.as_bytes());
         assert!(!res.valid);
         assert!(res.errors.iter().any(|e| e.contains("UNT segment count")));
+    }
+
+    #[test]
+    fn handles_malformed_multibyte_utf8_una_without_panic() {
+        let evil = "UNA€€€€€€UNB+UNOA:3'";
+        let res = inspect_edi(evil.as_bytes());
+        assert_eq!(res.standard, EdiStandard::Edifact);
+        assert!(!res.valid);
     }
 
     #[test]

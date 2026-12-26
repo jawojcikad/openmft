@@ -12,12 +12,15 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
+
+const MAX_OPEN_HANDLES_PER_SESSION: usize = 64;
 
 pub struct SftpServerHandle {
     pub local_addr: SocketAddr,
@@ -29,15 +32,26 @@ struct SftpServerState {
     config: Arc<OpenMftConfig>,
     ledger: AuditLedger,
     events: EventBus,
+    active_connections: Arc<AtomicUsize>,
 }
 
 impl russh::server::Server for SftpServerState {
     type Handler = SshSessionHandler;
 
     fn new_client(&mut self, peer_addr: Option<SocketAddr>) -> Self::Handler {
+        let prev = self.active_connections.fetch_add(1, Ordering::AcqRel);
+        let over_limit = prev >= self.config.sftp.max_connections;
+        if over_limit {
+            warn!(
+                ?peer_addr,
+                max = self.config.sftp.max_connections,
+                "SFTP connection rejected: max_connections reached"
+            );
+        }
         SshSessionHandler {
             state: self.clone(),
             peer_addr,
+            over_limit,
             authenticated_partner: None,
             channels: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -47,14 +61,27 @@ impl russh::server::Server for SftpServerState {
 struct SshSessionHandler {
     state: SftpServerState,
     peer_addr: Option<SocketAddr>,
+    over_limit: bool,
     authenticated_partner: Option<openmft_core::PartnerConfig>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+}
+
+impl Drop for SshSessionHandler {
+    fn drop(&mut self) {
+        self.state.active_connections.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl russh::server::Handler for SshSessionHandler {
     type Error = anyhow::Error;
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if self.over_limit {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            });
+        }
         let peer = self.peer_addr.map(|a| a.to_string()).unwrap_or_default();
         if let Some(partner) = self.state.config.find_partner_by_sftp_user(user)
             && partner.enabled
@@ -102,6 +129,12 @@ impl russh::server::Handler for SshSessionHandler {
         user: &str,
         key: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        if self.over_limit {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            });
+        }
         let peer = self.peer_addr.map(|a| a.to_string()).unwrap_or_default();
         if let Some(partner) = self.state.config.find_partner_by_sftp_user(user)
             && partner.enabled
@@ -254,7 +287,8 @@ impl ChrootedSftpSession {
         format!("{prefix}_{id}")
     }
 
-    /// Strict virtual chroot resolution: prevents `..`, null bytes, and escaping `jail_root`.
+    /// Strict virtual chroot resolution: prevents `..`, null bytes, and symlink escapes
+    /// even across deep non-existent subdirectories by canonicalizing the nearest existing ancestor.
     fn resolve_sandbox_path(&self, raw: &str) -> Result<(PathBuf, String), StatusCode> {
         if raw.contains('\0') {
             return Err(StatusCode::PermissionDenied);
@@ -280,17 +314,28 @@ impl ChrootedSftpSession {
             local.push(p);
         }
 
-        // Verify resolved ancestor does not escape jail via symlink
-        if let Ok(canon) = std::fs::canonicalize(&local)
-            && !canon.starts_with(&self.jail_root)
+        // Reject symlinks directly on the target path
+        if let Ok(sym_meta) = std::fs::symlink_metadata(&local)
+            && sym_meta.file_type().is_symlink()
         {
             return Err(StatusCode::PermissionDenied);
         }
-        if let Some(parent) = local.parent()
-            && let Ok(canon_parent) = std::fs::canonicalize(parent)
-            && !canon_parent.starts_with(&self.jail_root)
-        {
-            return Err(StatusCode::PermissionDenied);
+
+        // Walk upward to the nearest existing ancestor and verify canonical containment inside jail_root
+        let mut ancestor: &Path = &local;
+        loop {
+            if ancestor.exists() {
+                let canon = std::fs::canonicalize(ancestor)
+                    .map_err(|_| StatusCode::PermissionDenied)?;
+                if !canon.starts_with(&self.jail_root) {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                break;
+            }
+            match ancestor.parent() {
+                Some(p) if !p.as_os_str().is_empty() => ancestor = p,
+                _ => return Err(StatusCode::PermissionDenied),
+            }
         }
 
         let vpath = if rel_parts.is_empty() {
@@ -372,6 +417,9 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
     }
 
     async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
+        if self.files.len() + self.dirs.len() >= MAX_OPEN_HANDLES_PER_SESSION {
+            return Err(StatusCode::Failure);
+        }
         let (local, _) = self.resolve_sandbox_path(&path.to_string())?;
         let mut rd = fs::read_dir(&local).await.map_err(|_| StatusCode::NoSuchFile)?;
         let mut entries = Vec::new();
@@ -410,6 +458,9 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
         pflags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
+        if self.files.len() + self.dirs.len() >= MAX_OPEN_HANDLES_PER_SESSION {
+            return Err(StatusCode::Failure);
+        }
         let (local, vpath) = self.resolve_sandbox_path(&filename.to_string())?;
         if let Some(parent) = local.parent() {
             fs::create_dir_all(parent)
@@ -509,9 +560,7 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
             let _ = fh.file.flush().await;
             drop(fh.file);
             if fh.written {
-                if let Ok(bytes_vec) = fs::read(&fh.local_path).await {
-                    let sha256 = hex::encode(Sha256::digest(&bytes_vec));
-                    let total_len = bytes_vec.len() as u64;
+                if let Ok((sha256, total_len)) = stream_sha256_file(&fh.local_path).await {
                     let _ = self.ledger.record(NewAuditEvent {
                         protocol: "sftp".into(),
                         action: "upload".into(),
@@ -682,6 +731,7 @@ pub async fn start_sftp_server(
         config,
         ledger,
         events,
+        active_connections: Arc::new(AtomicUsize::new(0)),
     };
 
     let task = tokio::spawn(async move {
@@ -691,4 +741,21 @@ pub async fn start_sftp_server(
     });
 
     Ok(SftpServerHandle { local_addr, task })
+}
+
+/// Compute SHA-256 and byte length of a file in O(1) memory using 64 KiB streaming reads.
+async fn stream_sha256_file(path: &Path) -> Result<(String, u64)> {
+    let mut file = fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
 }

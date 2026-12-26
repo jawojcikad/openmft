@@ -2,12 +2,14 @@ use crate::engine::execute_workflow_on_file;
 use chrono::Utc;
 use cron::Schedule;
 use glob::Pattern;
+use notify::event::{AccessKind, AccessMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use openmft_core::{AuditLedger, EventBus, MftEvent, OpenMftConfig, WorkflowTrigger};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 
 /// Spawn background workflow runners:
@@ -157,29 +159,47 @@ pub fn start_workflow_daemons(
                     return;
                 }
                 info!(workflow = %wf_clone.id, dir = ?watch_dir, "FolderWatch active");
+                let mut seen_files: HashMap<PathBuf, (u64, Option<SystemTime>)> = HashMap::new();
 
                 while let Some(ev) = rx.recv().await {
-                    if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+                    // Prefer Close(Write) / Create / Name(rename-into-dir) to avoid firing mid-write
+                    let trigger_event = matches!(
+                        ev.kind,
+                        EventKind::Access(AccessKind::Close(AccessMode::Write))
+                            | EventKind::Create(_)
+                            | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    );
+                    if trigger_event {
                         for p in ev.paths {
-                            if p.is_file() {
-                                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                                let matched = Pattern::new(&glob_pat)
-                                    .map(|pat| pat.matches(fname))
-                                    .unwrap_or(true);
-                                if matched
-                                    && let Err(e) = execute_workflow_on_file(
-                                        &cfg,
-                                        &wf_clone,
-                                        &p,
-                                        None,
-                                        None,
-                                        &l,
-                                        Some(&bus),
-                                    )
-                                    .await
-                                {
-                                    warn!(workflow = %wf_clone.id, file = ?p, "FolderWatch run failed: {e}");
+                            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            // Ignore hidden atomic staging files like `.tmp.*`
+                            if fname.starts_with('.') || !p.is_file() {
+                                continue;
+                            }
+                            let matched = Pattern::new(&glob_pat)
+                                .map(|pat| pat.matches(fname))
+                                .unwrap_or(true);
+                            if !matched {
+                                continue;
+                            }
+                            if let Some(sig) = file_signature(&p) {
+                                if seen_files.get(&p) == Some(&sig) {
+                                    continue;
                                 }
+                                seen_files.insert(p.clone(), sig);
+                            }
+                            if let Err(e) = execute_workflow_on_file(
+                                &cfg,
+                                &wf_clone,
+                                &p,
+                                None,
+                                None,
+                                &l,
+                                Some(&bus),
+                            )
+                            .await
+                            {
+                                warn!(workflow = %wf_clone.id, file = ?p, "FolderWatch run failed: {e}");
                             }
                         }
                     }
@@ -200,6 +220,8 @@ pub fn start_workflow_daemons(
         let bus = events.clone();
         handles.push(tokio::spawn(async move {
             let mut last_fired: HashMap<String, i64> = HashMap::new();
+            let mut processed_files: HashMap<(String, PathBuf), (u64, Option<SystemTime>)> =
+                HashMap::new();
             let mut ticker = tokio::time::interval(Duration::from_secs(15));
             loop {
                 ticker.tick().await;
@@ -222,7 +244,9 @@ pub fn start_workflow_daemons(
                         {
                             continue;
                         }
-                        let Ok(schedule) = Schedule::from_str(expr) else {
+                        let normalized = normalize_cron_expr(expr);
+                        let Ok(schedule) = Schedule::from_str(&normalized) else {
+                            warn!(workflow = %wf.id, cron = %expr, "invalid cron expression");
                             continue;
                         };
                         let window_start = now - chrono::Duration::seconds(60);
@@ -233,27 +257,36 @@ pub fn start_workflow_daemons(
                             if let Ok(mut rd) = tokio::fs::read_dir(source_dir).await {
                                 while let Ok(Some(entry)) = rd.next_entry().await {
                                     let p = entry.path();
-                                    if p.is_file() {
-                                        let fname = p
-                                            .file_name()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("");
-                                        let ok = Pattern::new(pattern)
-                                            .map(|pat| pat.matches(fname))
-                                            .unwrap_or(true);
-                                        if ok {
-                                            let _ = execute_workflow_on_file(
-                                                &cfg,
-                                                wf,
-                                                &p,
-                                                None,
-                                                None,
-                                                &l,
-                                                Some(&bus),
-                                            )
-                                            .await;
-                                        }
+                                    let fname = p
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("");
+                                    if fname.starts_with('.') || !p.is_file() {
+                                        continue;
                                     }
+                                    let ok = Pattern::new(pattern)
+                                        .map(|pat| pat.matches(fname))
+                                        .unwrap_or(true);
+                                    if !ok {
+                                        continue;
+                                    }
+                                    let key = (wf.id.clone(), p.clone());
+                                    if let Some(sig) = file_signature(&p) {
+                                        if processed_files.get(&key) == Some(&sig) {
+                                            continue;
+                                        }
+                                        processed_files.insert(key, sig);
+                                    }
+                                    let _ = execute_workflow_on_file(
+                                        &cfg,
+                                        wf,
+                                        &p,
+                                        None,
+                                        None,
+                                        &l,
+                                        Some(&bus),
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -264,4 +297,19 @@ pub fn start_workflow_daemons(
     }
 
     handles
+}
+
+fn file_signature(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// Convert standard 5-field Unix cron ("0 6 * * MON-FRI") into 6-field cron ("0 0 6 * * MON-FRI").
+pub fn normalize_cron_expr(expr: &str) -> String {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() == 5 {
+        format!("0 {}", fields.join(" "))
+    } else {
+        expr.trim().to_string()
+    }
 }

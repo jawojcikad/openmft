@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -130,6 +130,7 @@ impl AuditLedger {
     fn init_conn(conn: Connection) -> Result<Self> {
         conn.execute_batch(
             r#"
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
             PRAGMA foreign_keys = ON;
@@ -157,6 +158,13 @@ impl AuditLedger {
             CREATE INDEX IF NOT EXISTS idx_audit_partner ON audit_events(partner_id);
             CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_events(timestamp);
 
+            CREATE TABLE IF NOT EXISTS as2_seen_messages (
+                partner_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                PRIMARY KEY (partner_id, message_id)
+            );
+
             CREATE TABLE IF NOT EXISTS workflow_runs (
                 run_id TEXT PRIMARY KEY,
                 workflow_id TEXT NOT NULL,
@@ -182,8 +190,11 @@ impl AuditLedger {
     }
 
     pub fn record(&self, new_ev: NewAuditEvent) -> Result<AuditEvent> {
-        let conn = self.conn.lock().map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let prev_hash: String = tx
             .query_row(
@@ -535,6 +546,20 @@ impl AuditLedger {
             ],
             recent_events,
         })
+    }
+
+    /// Atomically claim an AS2 `(partner_id, message_id)` pair for replay protection.
+    /// Returns `Ok(true)` if this is a fresh message, or `Ok(false)` if it is a duplicate replay.
+    pub fn claim_as2_message_id(&self, partner_id: &str, message_id: &str) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO as2_seen_messages (partner_id, message_id, received_at) VALUES (?1, ?2, ?3)",
+            params![partner_id, message_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Test helper: directly execute SQL (e.g., to simulate database tampering in tests).
