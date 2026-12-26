@@ -1,0 +1,22 @@
+<Settings>
+  <Hosts>
+    <SFTP ID="1001" Name="Nordic Bank SEPA" Host="sftp.nordicbank.example" Port="22" Username="acme_treasury"/>
+    <AS2 ID="1002" Name="AutoTier1 Logistics" PartnerName="AUTOTIER1_AS2" URL="https://as2.autotier1.example/as2" Sign="1" Encrypt="1"/>
+  </Hosts>
+  <Tasks>
+    <Task ID="501" Name="Daily SEPA Payment Dispatch" Active="1">
+      <Schedules>
+        <Schedule StartTime="16:45"/>
+      </Schedules>
+      <Source Type="FileSystem" Path="./data/sepa_outbox" FileMask="*.xml"/>
+      <Process ScriptName="PGP Encrypt" KeyFile="./data/keys/bank.pgp.pub"/>
+      <Destination Type="SFTP" HostID="1001" Path="/inbox/sepa"/>
+      <Destination Type="FileSystem" Path="./data/archive/sepa"/>
+    </Task>
+    <Task ID="502" Name="Inbound Automotive EDI Orders" Active="1">
+      <Source Type="AS2" HostID="1002"/>
+      <Process ScriptName="EDI Validate"/>
+      <Destination Type="FileSystem" Path="./data/erp_inbox/orders"/>
+    </Task>
+  </Tasks>
+</Settings>

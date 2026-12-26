@@ -1,0 +1,13 @@
+<project name="EU Retail EDIFACT Invoice Dispatch" mainModule="Main" version="2.0">
+  <module name="Main">
+    <monitor folder="./data/erp_outbox" fileNamePattern="*.edi"/>
+    <validateEdi standard="EDIFACT"/>
+    <pgpEncrypt publicKeyFile="./data/keys/partner.pgp.pub" armored="true"/>
+    <gzip/>
+    <rename template="{stem}_{date}.edi.pgp.gz"/>
+    <as2 resourceId="Biedronka_EDI" as2To="BIEDRONKA_AS2_PROD" url="https://as2.partner.example/as2" sign="true" encrypt="true">
+      <send subject="EDIFACT INVOIC Batch"/>
+    </as2>
+    <copy destDir="./data/archive/sent"/>
+  </module>
+</project>

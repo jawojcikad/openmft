@@ -1,0 +1,22 @@
+[package]
+name = "openmft-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+openmft-core.workspace = true
+openmft-crypto.workspace = true
+openmft-edi.workspace = true
+openmft-migrate.workspace = true
+openmft-workflow.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true

@@ -1,0 +1,72 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/openmft-core",
+    "crates/openmft-crypto",
+    "crates/openmft-edi",
+    "crates/openmft-sftp",
+    "crates/openmft-as2",
+    "crates/openmft-workflow",
+    "crates/openmft-migrate",
+    "crates/openmft-ui",
+    "crates/openmft-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["OpenMFT Contributors"]
+repository = "https://github.com/openmft/openmft"
+description = "Security-first, memory-safe Managed File Transfer (SFTP/AS2/EDI) & workflow automation gateway"
+
+[workspace.dependencies]
+anyhow = "1"
+argon2 = "0.6.0"
+axum = { version = "0.8", features = ["macros", "multipart"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+cron = "0.15"
+flate2 = "1.1"
+glob = "0.3"
+hex = "0.4"
+http = "1"
+notify = "8"
+quick-xml = "0.37"
+rand = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+zeroize = { version = "1.8", features = ["derive"] }
+
+# Internal workspace crates
+openmft-core = { path = "crates/openmft-core" }
+openmft-crypto = { path = "crates/openmft-crypto" }
+openmft-edi = { path = "crates/openmft-edi" }
+openmft-sftp = { path = "crates/openmft-sftp" }
+openmft-as2 = { path = "crates/openmft-as2" }
+openmft-workflow = { path = "crates/openmft-workflow" }
+openmft-migrate = { path = "crates/openmft-migrate" }
+openmft-ui = { path = "crates/openmft-ui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

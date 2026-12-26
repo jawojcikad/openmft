@@ -1,0 +1,557 @@
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use openmft_as2::{As2SendRequest, send_as2_message, start_as2_server};
+use openmft_core::{
+    AuditLedger, EventBus, OpenMftConfig, PartnerConfig, RetryPolicy, WorkflowConfig, WorkflowStep,
+    WorkflowTrigger, config,
+};
+use openmft_crypto::{cms_ops, pgp_ops, x509_ops};
+use openmft_migrate::{LegacyVendor, migrate_xml};
+use openmft_sftp::{SftpPushTarget, sftp_download_bytes, sftp_upload_bytes, start_sftp_server};
+use openmft_ui::start_ui_server;
+use openmft_workflow::{run_shadow_diff, start_workflow_daemons};
+use std::io::Write;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+
+const SAMPLE_EDIFACT: &[u8] = concat!(
+    "UNA:+.? '",
+    "UNB+UNOA:3+ACME_SUPPLIER:14+RETAIL_BUYER:14+261226:1200+000042'",
+    "UNH+1+INVOIC:D:96A:UN'",
+    "BGM+380+INV-2026-042+9'",
+    "DTM+137:20261226:102'",
+    "UNT+4+1'",
+    "UNZ+1+000042'"
+)
+.as_bytes();
+
+const SAMPLE_X12_850: &[u8] = concat!(
+    "ISA*00*          *00*          *ZZ*SENDER_PARTNER *ZZ*OPENMFT_HUB    *261226*1200*U*00401*000000077*0*P*:~",
+    "GS*PO*SENDER_PARTNER*OPENMFT_HUB*20261226*1200*1*X*004010~",
+    "ST*850*0001~",
+    "BEG*00*SA*PO-2026-77**20261226~",
+    "SE*3*0001~",
+    "GE*1*1~",
+    "IEA*1*000000077~"
+)
+.as_bytes();
+
+#[tokio::test]
+async fn e2e_sftp_chroot_auth_and_pgp_workflow() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let keys_dir = root.join("keys");
+    let erp_inbox = root.join("erp_inbox");
+    std::fs::create_dir_all(&keys_dir).unwrap();
+
+    let pgp_kp = pgp_ops::generate_keypair("ERP Archive <erp@openmft.local>").unwrap();
+    let pgp_pub = keys_dir.join("erp.pub.asc");
+    let pgp_sec = keys_dir.join("erp.sec.asc");
+    std::fs::write(&pgp_pub, &pgp_kp.public_key_armored).unwrap();
+    std::fs::write(&pgp_sec, &pgp_kp.secret_key_armored).unwrap();
+
+    let mut cfg = OpenMftConfig {
+        data_dir: root.to_path_buf(),
+        database_path: root.join("audit.db"),
+        ..Default::default()
+    };
+    cfg.sftp.listen_addr = "127.0.0.1:0".into();
+    cfg.sftp.host_key_path = keys_dir.join("host_ed25519");
+    cfg.sftp.root_dir = root.join("sftp_root");
+    cfg.partners.push(PartnerConfig {
+        id: "acme".into(),
+        name: "Acme Partner".into(),
+        enabled: true,
+        as2_id: None,
+        as2_url: None,
+        as2_cert_path: None,
+        as2_sign: false,
+        as2_encrypt: false,
+        as2_request_signed_mdn: false,
+        sftp_username: Some("acme_user".into()),
+        sftp_password_hash: Some(config::hash_password("UltraSafePass!2026").unwrap()),
+        sftp_authorized_keys: Vec::new(),
+        sftp_home_subdir: Some("acme_jail".into()),
+        pgp_public_key_path: Some(pgp_pub.clone()),
+        pgp_secret_key_path: Some(pgp_sec.clone()),
+    });
+    cfg.workflows.push(WorkflowConfig {
+        id: "inbound_edifact_pgp".into(),
+        name: "Validate EDIFACT and PGP Encrypt".into(),
+        enabled: true,
+        shadow_mode: false,
+        trigger: WorkflowTrigger::SftpUpload {
+            partner_id: Some("acme".into()),
+            path_pattern: "*.edi".into(),
+        },
+        steps: vec![
+            WorkflowStep::EdiValidate {
+                expected_standard: Some("EDIFACT".into()),
+                fail_on_error: true,
+            },
+            WorkflowStep::PgpEncrypt {
+                recipient_key_path: pgp_pub.clone(),
+                armor: true,
+            },
+            WorkflowStep::Rename {
+                template: "{stem}.edi.pgp".into(),
+            },
+            WorkflowStep::CopyLocal {
+                destination_dir: erp_inbox.clone(),
+                overwrite: true,
+            },
+        ],
+        retry: RetryPolicy::default(),
+    });
+
+    let cfg = Arc::new(cfg);
+    let ledger = AuditLedger::open(&cfg.database_path).unwrap();
+    let events = EventBus::default();
+
+    let sftp_srv = start_sftp_server(cfg.clone(), ledger.clone(), events.clone())
+        .await
+        .unwrap();
+    let daemons = start_workflow_daemons(cfg.clone(), ledger.clone(), events.clone());
+
+    // 1. Wrong password must be rejected
+    let bad_target = SftpPushTarget {
+        host: "127.0.0.1".into(),
+        port: sftp_srv.local_addr.port(),
+        username: "acme_user".into(),
+        password: Some("wrong-password".into()),
+        private_key_path: None,
+    };
+    assert!(sftp_upload_bytes(&bad_target, "/inv.edi", SAMPLE_EDIFACT).await.is_err());
+
+    // 2. Valid upload + traversal attempt must stay strictly inside acme_jail
+    let good_target = SftpPushTarget {
+        host: "127.0.0.1".into(),
+        port: sftp_srv.local_addr.port(),
+        username: "acme_user".into(),
+        password: Some("UltraSafePass!2026".into()),
+        private_key_path: None,
+    };
+    sftp_upload_bytes(&good_target, "/../../../invoice_42.edi", SAMPLE_EDIFACT)
+        .await
+        .unwrap();
+
+    // File must be jailed inside sftp_root/acme_jail/invoice_42.edi (NOT escaped!)
+    assert!(root.join("sftp_root/acme_jail/invoice_42.edi").exists());
+    assert!(!root.join("invoice_42.edi").exists());
+
+    // Download roundtrip check
+    let downloaded = sftp_download_bytes(&good_target, "/invoice_42.edi")
+        .await
+        .unwrap();
+    assert_eq!(downloaded, SAMPLE_EDIFACT);
+
+    // 3. Wait for event-driven workflow to validate EDIFACT & PGP-encrypt into erp_inbox
+    let archived_pgp = erp_inbox.join("invoice_42.edi.pgp");
+    for _ in 0..40 {
+        if archived_pgp.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(archived_pgp.exists(), "workflow did not produce PGP archive");
+
+    let enc_bytes = std::fs::read(&archived_pgp).unwrap();
+    let sec_key = pgp_ops::load_secret_key(&pgp_sec).unwrap();
+    let decrypted = pgp_ops::decrypt_bytes(&sec_key, None, &enc_bytes).unwrap();
+    assert_eq!(decrypted, SAMPLE_EDIFACT);
+
+    // 4. Verify cryptographic audit chain integrity
+    let report = ledger.verify_chain().unwrap();
+    assert!(report.valid);
+    assert!(report.total_events >= 4); // auth_failure, auth_success, upload, download, workflow
+
+    sftp_srv.task.abort();
+    for d in daemons {
+        d.abort();
+    }
+}
+
+#[tokio::test]
+async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Generate two distinct RSA-2048 X.509 identities: Hub & Partner
+    let hub_id = x509_ops::generate_self_signed_rsa_cert("hub.openmft.local", 365).unwrap();
+    let partner_id = x509_ops::generate_self_signed_rsa_cert("partner.edi.local", 365).unwrap();
+
+    let hub_cert = root.join("hub.crt.pem");
+    let hub_key = root.join("hub.key.pem");
+    let partner_cert = root.join("partner.crt.pem");
+    let partner_key = root.join("partner.key.pem");
+    std::fs::write(&hub_cert, &hub_id.cert_pem).unwrap();
+    std::fs::write(&hub_key, &hub_id.key_pem).unwrap();
+    std::fs::write(&partner_cert, &partner_id.cert_pem).unwrap();
+    std::fs::write(&partner_key, &partner_id.key_pem).unwrap();
+
+    // Start receiving AS2 Hub (requires BOTH signature & encryption!)
+    let mut hub_cfg = OpenMftConfig {
+        database_path: root.join("hub_audit.db"),
+        ..Default::default()
+    };
+    hub_cfg.as2.listen_addr = "127.0.0.1:0".into();
+    hub_cfg.as2.local_as2_id = "OPENMFT_HUB".into();
+    hub_cfg.as2.cert_path = hub_cert.clone();
+    hub_cfg.as2.key_path = hub_key.clone();
+    hub_cfg.as2.inbox_dir = root.join("hub_inbox");
+    hub_cfg.as2.require_signature = true;
+    hub_cfg.as2.require_encryption = true;
+    hub_cfg.partners.push(PartnerConfig {
+        id: "sender_corp".into(),
+        name: "Sender Corp".into(),
+        enabled: true,
+        as2_id: Some("SENDER_PARTNER".into()),
+        as2_url: None,
+        as2_cert_path: Some(partner_cert.clone()),
+        as2_sign: true,
+        as2_encrypt: true,
+        as2_request_signed_mdn: true,
+        sftp_username: None,
+        sftp_password_hash: None,
+        sftp_authorized_keys: Vec::new(),
+        sftp_home_subdir: None,
+        pgp_public_key_path: None,
+        pgp_secret_key_path: None,
+    });
+
+    let hub_ledger = AuditLedger::open(&hub_cfg.database_path).unwrap();
+    let hub_events = EventBus::default();
+    let as2_srv = start_as2_server(Arc::new(hub_cfg), hub_ledger.clone(), hub_events)
+        .await
+        .unwrap();
+
+    // Configure sender client targeting the live Hub
+    let mut sender_cfg = OpenMftConfig::default();
+    sender_cfg.as2.local_as2_id = "SENDER_PARTNER".into();
+    sender_cfg.as2.cert_path = partner_cert;
+    sender_cfg.as2.key_path = partner_key;
+
+    let hub_as_partner = PartnerConfig {
+        id: "hub".into(),
+        name: "OpenMFT Hub".into(),
+        enabled: true,
+        as2_id: Some("OPENMFT_HUB".into()),
+        as2_url: Some(format!("http://{}/as2", as2_srv.local_addr)),
+        as2_cert_path: Some(hub_cert),
+        as2_sign: true,
+        as2_encrypt: true,
+        as2_request_signed_mdn: true,
+        sftp_username: None,
+        sftp_password_hash: None,
+        sftp_authorized_keys: Vec::new(),
+        sftp_home_subdir: None,
+        pgp_public_key_path: None,
+        pgp_secret_key_path: None,
+    };
+
+    let sender_ledger = AuditLedger::open(root.join("sender_audit.db")).unwrap();
+    let outcome = send_as2_message(
+        &sender_cfg,
+        &hub_as_partner,
+        As2SendRequest {
+            filename: "po_77.x12".into(),
+            content_type: "application/edi-x12".into(),
+            payload: SAMPLE_X12_850.to_vec(),
+            subject: Some("X12 850 Purchase Order".into()),
+        },
+        Some(&sender_ledger),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.http_status, 200);
+    assert!(outcome.mic_matched, "AS2 SHA-256 MIC must match");
+    assert!(
+        outcome.mdn_signature_verified,
+        "AS2 signed MDN CMS signature must verify"
+    );
+    assert!(outcome.mdn_disposition.contains("processed"));
+
+    let saved = std::fs::read(root.join("hub_inbox/sender_corp/po_77.x12")).unwrap();
+    assert_eq!(saved, SAMPLE_X12_850);
+    assert!(hub_ledger.verify_chain().unwrap().valid);
+    assert!(sender_ledger.verify_chain().unwrap().valid);
+
+    as2_srv.task.abort();
+}
+
+#[test]
+fn real_interop_with_gnupg_and_openssl_cli() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // --- 1. Real GnuPG interoperability ---
+    let gpg_home = root.join("gnupg");
+    std::fs::create_dir_all(&gpg_home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gpg_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let kp = pgp_ops::generate_keypair("Interop Test <interop@openmft.local>").unwrap();
+    let pub_path = root.join("key.pub.asc");
+    let sec_path = root.join("key.sec.asc");
+    std::fs::write(&pub_path, &kp.public_key_armored).unwrap();
+    std::fs::write(&sec_path, &kp.secret_key_armored).unwrap();
+
+    // Encrypt with OpenMFT -> Decrypt with real GNU `gpg`
+    let pub_key = pgp_ops::load_public_key(&pub_path).unwrap();
+    let enc_by_openmft = pgp_ops::encrypt_bytes(&pub_key, SAMPLE_EDIFACT, true).unwrap();
+    let enc_file = root.join("openmft.pgp");
+    std::fs::write(&enc_file, &enc_by_openmft).unwrap();
+
+    let import_out = Command::new("gpg")
+        .env("GNUPGHOME", &gpg_home)
+        .args(["--batch", "--import", sec_path.to_str().unwrap()])
+        .output()
+        .expect("gpg must be installed");
+    assert!(
+        import_out.status.success(),
+        "gpg import failed: {}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+
+    let dec_out = Command::new("gpg")
+        .env("GNUPGHOME", &gpg_home)
+        .args([
+            "--batch",
+            "--yes",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--decrypt",
+            enc_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dec_out.status.success(),
+        "gpg decrypt failed: {}",
+        String::from_utf8_lossy(&dec_out.stderr)
+    );
+    assert_eq!(dec_out.stdout, SAMPLE_EDIFACT);
+
+    // Encrypt with real GNU `gpg` -> Decrypt with OpenMFT
+    let plain_file = root.join("plain.edi");
+    let gpg_enc_file = root.join("gpg_enc.pgp");
+    std::fs::write(&plain_file, SAMPLE_EDIFACT).unwrap();
+    let gpg_enc = Command::new("gpg")
+        .env("GNUPGHOME", &gpg_home)
+        .args([
+            "--batch",
+            "--yes",
+            "--trust-model",
+            "always",
+            "--armor",
+            "--encrypt",
+            "-r",
+            "interop@openmft.local",
+            "-o",
+            gpg_enc_file.to_str().unwrap(),
+            plain_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gpg_enc.status.success(),
+        "gpg encrypt failed: {}",
+        String::from_utf8_lossy(&gpg_enc.stderr)
+    );
+    let sec_key = pgp_ops::load_secret_key(&sec_path).unwrap();
+    let dec_by_openmft =
+        pgp_ops::decrypt_bytes(&sec_key, None, &std::fs::read(&gpg_enc_file).unwrap()).unwrap();
+    assert_eq!(dec_by_openmft, SAMPLE_EDIFACT);
+
+    // --- 2. Real OpenSSL CMS interoperability (RFC 5652 S/MIME) ---
+    let x509 = x509_ops::generate_self_signed_rsa_cert("openssl.interop.local", 365).unwrap();
+    let cert_path = root.join("id.crt.pem");
+    let key_path = root.join("id.key.pem");
+    std::fs::write(&cert_path, &x509.cert_pem).unwrap();
+    std::fs::write(&key_path, &x509.key_pem).unwrap();
+
+    let cert = x509_ops::load_certificate(&cert_path).unwrap();
+    let key = x509_ops::load_rsa_private_key(&key_path).unwrap();
+
+    // Sign detached with OpenMFT -> Verify with real `openssl cms -verify`
+    let sig_der = cms_ops::cms_sign_detached(SAMPLE_X12_850, &cert, &key).unwrap();
+    let data_path = root.join("x12.dat");
+    let sig_path = root.join("sig.der");
+    std::fs::write(&data_path, SAMPLE_X12_850).unwrap();
+    std::fs::write(&sig_path, &sig_der).unwrap();
+
+    let ossl_verify = Command::new("openssl")
+        .args([
+            "cms",
+            "-verify",
+            "-binary",
+            "-inform",
+            "DER",
+            "-in",
+            sig_path.to_str().unwrap(),
+            "-content",
+            data_path.to_str().unwrap(),
+            "-certfile",
+            cert_path.to_str().unwrap(),
+            "-noverify",
+            "-out",
+            "/dev/null",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ossl_verify.status.success(),
+        "openssl cms -verify failed: {}",
+        String::from_utf8_lossy(&ossl_verify.stderr)
+    );
+
+    // Encrypt with OpenMFT -> Decrypt with real `openssl cms -decrypt`
+    let env_der = cms_ops::cms_encrypt(SAMPLE_X12_850, &cert).unwrap();
+    let env_path = root.join("env.der");
+    std::fs::write(&env_path, &env_der).unwrap();
+
+    let ossl_dec = Command::new("openssl")
+        .args([
+            "cms",
+            "-decrypt",
+            "-binary",
+            "-inform",
+            "DER",
+            "-in",
+            env_path.to_str().unwrap(),
+            "-recip",
+            cert_path.to_str().unwrap(),
+            "-inkey",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ossl_dec.status.success(),
+        "openssl cms -decrypt failed: {}",
+        String::from_utf8_lossy(&ossl_dec.stderr)
+    );
+    assert_eq!(ossl_dec.stdout, SAMPLE_X12_850);
+}
+
+#[tokio::test]
+async fn e2e_migrate_shadow_diff_and_embedded_ui_api() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // 1. Migrate a GoAnywhere XML project & run Shadow Diff against legacy baseline
+    let ga_xml = r#"
+    <project name="Legacy Invoice Compressor">
+      <module name="Main">
+        <validateEdi standard="EDIFACT"/>
+        <gzip/>
+        <copy destDir="./prod_never_touched"/>
+      </module>
+    </project>
+    "#;
+    let migrated = migrate_xml(LegacyVendor::GoAnywhere, ga_xml).unwrap();
+    assert_eq!(migrated.report.coverage_percent, 100.0);
+    assert!(migrated.config.workflows[0].shadow_mode);
+
+    let input_dir = root.join("in");
+    let baseline_dir = root.join("legacy_baseline");
+    let shadow_out = root.join("shadow_out");
+    std::fs::create_dir_all(&input_dir).unwrap();
+    std::fs::create_dir_all(&baseline_dir).unwrap();
+    std::fs::write(input_dir.join("inv_01.edi"), SAMPLE_EDIFACT).unwrap();
+
+    // Produce exact expected baseline gzip output
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(SAMPLE_EDIFACT).unwrap();
+    let gz_bytes = enc.finish().unwrap();
+    std::fs::write(baseline_dir.join("inv_01.edi.gz"), &gz_bytes).unwrap();
+
+    let ledger = AuditLedger::open(root.join("shadow.db")).unwrap();
+    let diff_report = run_shadow_diff(
+        &migrated.config,
+        &migrated.config.workflows[0],
+        &input_dir,
+        &baseline_dir,
+        &shadow_out,
+        &ledger,
+    )
+    .await
+    .unwrap();
+    assert_eq!(diff_report.exact_matches, 1);
+    assert_eq!(diff_report.mismatches, 0);
+    assert_eq!(diff_report.parity_percent, 100.0);
+    // Production destination must NOT have been touched during Shadow Mode!
+    assert!(!root.join("prod_never_touched").exists());
+
+    // 2. Boot embedded Web Ops UI and verify API endpoints + tamper detection
+    let mut ui_cfg = migrated.config;
+    ui_cfg.ui.listen_addr = "127.0.0.1:0".into();
+    let ui_srv = start_ui_server(Arc::new(ui_cfg), ledger.clone())
+        .await
+        .unwrap();
+    let base = format!("http://{}", ui_srv.local_addr);
+    let http = reqwest::Client::new();
+
+    let index_html = http.get(&base).send().await.unwrap().text().await.unwrap();
+    assert!(index_html.contains("OpenMFT"));
+
+    let overview: serde_json::Value = http
+        .get(format!("{base}/api/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(overview["chain"]["valid"], true);
+    assert!(overview["rss_mb"].as_f64().unwrap_or(0.0) < 200.0);
+
+    let mig_resp: serde_json::Value = http
+        .post(format!("{base}/api/migrate"))
+        .json(&serde_json::json!({
+            "vendor": "move_it",
+            "xml": "<Settings><Hosts><AS2 ID='1' Name='Retail' PartnerName='RET_AS2' URL='https://as2.ret.eu'/></Hosts><Tasks><Task Name='Orders'><Source Type='AS2' HostID='1'/><Destination Type='FileSystem' Path='/in'/></Task></Tasks></Settings>"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mig_resp["report"]["partners_migrated"], 1);
+
+    let compliance: serde_json::Value = http
+        .get(format!("{base}/api/compliance/export"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compliance["chain_verification"]["valid"], true);
+
+    // Tamper with SQLite audit row directly and confirm UI verify catches it!
+    ledger
+        .execute_raw_for_test("UPDATE audit_events SET status = 'tampered' WHERE seq = 1")
+        .unwrap();
+    let verify_after: serde_json::Value = http
+        .post(format!("{base}/api/audit/verify"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(verify_after["valid"], false);
+    assert_eq!(verify_after["first_broken_seq"], 1);
+
+    ui_srv.task.abort();
+}

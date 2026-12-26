@@ -1,0 +1,40 @@
+[package]
+name = "openmft-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openmft"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+argon2.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+openmft-as2.workspace = true
+openmft-core.workspace = true
+openmft-crypto.workspace = true
+openmft-edi.workspace = true
+openmft-migrate.workspace = true
+openmft-sftp.workspace = true
+openmft-ui.workspace = true
+openmft-workflow.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
+

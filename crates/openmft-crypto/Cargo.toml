@@ -1,0 +1,32 @@
+[package]
+name = "openmft-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes = "0.9"
+anyhow.workspace = true
+base64.workspace = true
+cbc = "0.2"
+chrono.workspace = true
+cipher = { version = "0.5", features = ["alloc", "block-padding", "rand_core"] }
+cms = { version = "0.3.0-rc.2", features = ["builder", "pem", "std"] }
+const-oid = { version = "0.10", features = ["db"] }
+der = { version = "0.8", features = ["ber", "derive", "oid", "pem", "std"] }
+hex.workspace = true
+pem-rfc7468 = "1"
+pgp = "0.23.1"
+pkcs8 = { version = "0.11", features = ["pem", "std"] }
+rand.workspace = true
+rsa = { version = "0.10", features = ["pkcs1v15", "std"] }
+serde.workspace = true
+sha2.workspace = true
+signature = { version = "3", features = ["digest", "alloc"] }
+spki = { version = "0.8", features = ["alloc", "std"] }
+thiserror.workspace = true
+x509-cert = { version = "0.3", features = ["builder", "pem", "std"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
