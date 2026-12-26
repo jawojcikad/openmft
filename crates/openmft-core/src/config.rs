@@ -151,6 +151,15 @@ impl OpenMftConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    /// Require TLS 1.3 minimum (disables TLS 1.2) when true
+    #[serde(default)]
+    pub min_tls13: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SftpConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -162,6 +171,19 @@ pub struct SftpConfig {
     pub root_dir: PathBuf,
     #[serde(default = "default_max_conn")]
     pub max_connections: usize,
+    /// Max auth attempts per IP per minute (default: 30)
+    #[serde(default = "default_auth_rpm")]
+    pub auth_rate_limit_per_min: u32,
+    /// Burst auth attempts per IP (default: 10)
+    #[serde(default = "default_auth_burst")]
+    pub auth_rate_limit_burst: u32,
+}
+
+fn default_auth_rpm() -> u32 {
+    30
+}
+fn default_auth_burst() -> u32 {
+    10
 }
 
 fn default_true() -> bool {
@@ -188,6 +210,8 @@ impl Default for SftpConfig {
             host_key_path: default_host_key(),
             root_dir: default_sftp_root(),
             max_connections: default_max_conn(),
+            auth_rate_limit_per_min: default_auth_rpm(),
+            auth_rate_limit_burst: default_auth_burst(),
         }
     }
 }
@@ -215,10 +239,25 @@ pub struct As2Config {
     /// Maximum accepted AS2 request body size in bytes (default: 64 MiB)
     #[serde(default = "default_as2_max_bytes")]
     pub max_message_bytes: usize,
+    /// Optional native rustls TLS configuration for HTTPS AS2 termination
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+    /// Max inbound AS2 requests per IP per minute (default: 120)
+    #[serde(default = "default_as2_rpm")]
+    pub rate_limit_per_min: u32,
+    /// Burst inbound AS2 requests per IP (default: 30)
+    #[serde(default = "default_as2_burst")]
+    pub rate_limit_burst: u32,
 }
 
 fn default_as2_max_bytes() -> usize {
     64 * 1024 * 1024
+}
+fn default_as2_rpm() -> u32 {
+    120
+}
+fn default_as2_burst() -> u32 {
+    30
 }
 
 fn default_as2_addr() -> String {
@@ -253,6 +292,9 @@ impl Default for As2Config {
             require_signature: false,
             require_encryption: false,
             max_message_bytes: default_as2_max_bytes(),
+            tls: None,
+            rate_limit_per_min: default_as2_rpm(),
+            rate_limit_burst: default_as2_burst(),
         }
     }
 }
@@ -265,10 +307,24 @@ pub struct UiConfig {
     pub listen_addr: String,
     #[serde(default)]
     pub api_token: Option<String>,
+    /// Optional native rustls TLS configuration for HTTPS Ops UI
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+    /// Max failed auth attempts per IP per minute (default: 20)
+    #[serde(default = "default_ui_auth_rpm")]
+    pub auth_rate_limit_per_min: u32,
+    #[serde(default = "default_ui_auth_burst")]
+    pub auth_rate_limit_burst: u32,
 }
 
 fn default_ui_addr() -> String {
     "127.0.0.1:8443".to_string()
+}
+fn default_ui_auth_rpm() -> u32 {
+    20
+}
+fn default_ui_auth_burst() -> u32 {
+    10
 }
 
 impl Default for UiConfig {
@@ -277,6 +333,9 @@ impl Default for UiConfig {
             enabled: true,
             listen_addr: default_ui_addr(),
             api_token: None,
+            tls: None,
+            auth_rate_limit_per_min: default_ui_auth_rpm(),
+            auth_rate_limit_burst: default_ui_auth_burst(),
         }
     }
 }
@@ -293,6 +352,9 @@ pub struct PartnerConfig {
     pub as2_url: Option<String>,
     #[serde(default)]
     pub as2_cert_path: Option<PathBuf>,
+    /// Optional CA certificate PEM to trust when sending outbound HTTPS AS2 requests to this partner
+    #[serde(default)]
+    pub as2_ca_cert_path: Option<PathBuf>,
     #[serde(default = "default_true")]
     pub as2_sign: bool,
     #[serde(default = "default_true")]

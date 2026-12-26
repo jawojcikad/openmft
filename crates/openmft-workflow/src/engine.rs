@@ -248,8 +248,15 @@ async fn run_steps_once(
                 recipient_key_path,
                 armor,
             } => {
-                let pub_key = pgp_ops::load_public_key(recipient_key_path)?;
-                current_bytes = pgp_ops::encrypt_bytes(&pub_key, &current_bytes, *armor)?;
+                let key_path = recipient_key_path.clone();
+                let data = current_bytes;
+                let armor_flag = *armor;
+                current_bytes = tokio::task::spawn_blocking(move || {
+                    let pub_key = pgp_ops::load_public_key(&key_path)?;
+                    pgp_ops::encrypt_bytes(&pub_key, &data, armor_flag)
+                })
+                .await
+                .context("PGP encrypt worker panicked")??;
                 logs.push(StepExecutionLog {
                     index: idx,
                     step_type: "pgp_encrypt".into(),
@@ -261,9 +268,15 @@ async fn run_steps_once(
                 secret_key_path,
                 passphrase,
             } => {
-                let sec_key = pgp_ops::load_secret_key(secret_key_path)?;
-                current_bytes =
-                    pgp_ops::decrypt_bytes(&sec_key, passphrase.as_deref(), &current_bytes)?;
+                let key_path = secret_key_path.clone();
+                let pw = passphrase.clone();
+                let data = current_bytes;
+                current_bytes = tokio::task::spawn_blocking(move || {
+                    let sec_key = pgp_ops::load_secret_key(&key_path)?;
+                    pgp_ops::decrypt_bytes(&sec_key, pw.as_deref(), &data)
+                })
+                .await
+                .context("PGP decrypt worker panicked")??;
                 logs.push(StepExecutionLog {
                     index: idx,
                     step_type: "pgp_decrypt".into(),
@@ -275,9 +288,15 @@ async fn run_steps_once(
                 secret_key_path,
                 passphrase,
             } => {
-                let sec_key = pgp_ops::load_secret_key(secret_key_path)?;
-                current_bytes =
-                    pgp_ops::sign_bytes(&sec_key, passphrase.as_deref(), &current_bytes, true)?;
+                let key_path = secret_key_path.clone();
+                let pw = passphrase.clone();
+                let data = current_bytes;
+                current_bytes = tokio::task::spawn_blocking(move || {
+                    let sec_key = pgp_ops::load_secret_key(&key_path)?;
+                    pgp_ops::sign_bytes(&sec_key, pw.as_deref(), &data, true)
+                })
+                .await
+                .context("PGP sign worker panicked")??;
                 logs.push(StepExecutionLog {
                     index: idx,
                     step_type: "pgp_sign".into(),
@@ -286,8 +305,14 @@ async fn run_steps_once(
                 });
             }
             WorkflowStep::PgpVerify { public_key_path } => {
-                let pub_key = pgp_ops::load_public_key(public_key_path)?;
-                current_bytes = pgp_ops::verify_bytes(&pub_key, &current_bytes)?;
+                let key_path = public_key_path.clone();
+                let data = current_bytes;
+                current_bytes = tokio::task::spawn_blocking(move || {
+                    let pub_key = pgp_ops::load_public_key(&key_path)?;
+                    pgp_ops::verify_bytes(&pub_key, &data)
+                })
+                .await
+                .context("PGP verify worker panicked")??;
                 logs.push(StepExecutionLog {
                     index: idx,
                     step_type: "pgp_verify".into(),
@@ -296,9 +321,14 @@ async fn run_steps_once(
                 });
             }
             WorkflowStep::GzipCompress => {
-                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-                encoder.write_all(&current_bytes)?;
-                current_bytes = encoder.finish()?;
+                let data = current_bytes;
+                current_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                    encoder.write_all(&data)?;
+                    Ok(encoder.finish()?)
+                })
+                .await
+                .context("gzip compress worker panicked")??;
                 if !current_name.ends_with(".gz") {
                     current_name.push_str(".gz");
                 }
@@ -310,16 +340,21 @@ async fn run_steps_once(
                 });
             }
             WorkflowStep::GzipDecompress => {
-                let decoder = GzDecoder::new(current_bytes.as_slice());
-                let mut limited = decoder.take(MAX_DECOMPRESS_BYTES + 1);
-                let mut out = Vec::new();
-                limited.read_to_end(&mut out)?;
-                if out.len() as u64 > MAX_DECOMPRESS_BYTES {
-                    return Err(anyhow!(
-                        "gzip decompression exceeded maximum safety limit ({MAX_DECOMPRESS_BYTES} bytes)"
-                    ));
-                }
-                current_bytes = out;
+                let data = current_bytes;
+                current_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    let decoder = GzDecoder::new(data.as_slice());
+                    let mut limited = decoder.take(MAX_DECOMPRESS_BYTES + 1);
+                    let mut out = Vec::new();
+                    limited.read_to_end(&mut out)?;
+                    if out.len() as u64 > MAX_DECOMPRESS_BYTES {
+                        return Err(anyhow!(
+                            "gzip decompression exceeded maximum safety limit ({MAX_DECOMPRESS_BYTES} bytes)"
+                        ));
+                    }
+                    Ok(out)
+                })
+                .await
+                .context("gzip decompress worker panicked")??;
                 if let Some(stripped) = current_name.strip_suffix(".gz") {
                     current_name = stripped.to_string();
                 }

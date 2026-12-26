@@ -1,11 +1,14 @@
 use anyhow::{Context, Result};
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use openmft_core::{AuditLedger, ChainVerificationReport, OpenMftConfig};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as HyperBuilder;
+use openmft_core::{AuditLedger, ChainVerificationReport, IpRateLimiter, OpenMftConfig};
+use openmft_crypto::tls_ops;
 use openmft_crypto::x509_ops::{self, CertificateInfo};
 use openmft_migrate::LegacyVendor;
 use rust_embed::Embed;
@@ -13,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
+use tower::Service;
 use tracing::{info, warn};
 
 #[derive(Embed)]
@@ -24,6 +28,7 @@ pub struct UiState {
     pub config: Arc<OpenMftConfig>,
     pub ledger: AuditLedger,
     pub last_chain_report: Arc<RwLock<ChainVerificationReport>>,
+    pub auth_limiter: IpRateLimiter,
 }
 
 impl UiState {
@@ -36,16 +41,22 @@ impl UiState {
             head_hash: String::new(),
             verified_at: chrono::Utc::now().to_rfc3339(),
         });
+        let auth_limiter = IpRateLimiter::new(
+            config.ui.auth_rate_limit_per_min,
+            config.ui.auth_rate_limit_burst,
+        );
         Self {
             config,
             ledger,
             last_chain_report: Arc::new(RwLock::new(initial_report)),
+            auth_limiter,
         }
     }
 }
 
 pub struct UiServerHandle {
     pub local_addr: SocketAddr,
+    pub tls_enabled: bool,
     pub task: tokio::task::JoinHandle<()>,
 }
 
@@ -93,16 +104,80 @@ pub async fn start_ui_server(
         .await
         .with_context(|| format!("failed to bind Web Ops UI on {}", config.ui.listen_addr))?;
     let local_addr = listener.local_addr()?;
-    info!(%local_addr, "OpenMFT Web Ops Console listening");
+
+    let tls_acceptor = if let Some(tls) = &config.ui.tls {
+        Some(tls_ops::build_tls_acceptor(
+            &tls.cert_path,
+            &tls.key_path,
+            tls.min_tls13,
+        )?)
+    } else {
+        None
+    };
+    let tls_enabled = tls_acceptor.is_some();
+
+    info!(
+        %local_addr,
+        tls = tls_enabled,
+        "OpenMFT Web Ops Console listening"
+    );
 
     let app = ui_router(UiState::new(config, ledger));
-    let task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            warn!("UI server exited: {e}");
-        }
-    });
+    let task = if let Some(acceptor) = tls_acceptor {
+        tokio::spawn(async move {
+            loop {
+                let (tcp_stream, peer_addr) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        warn!("UI TCP accept error: {e}");
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let tls_stream = match acceptor.accept(tcp_stream).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!(%peer_addr, "UI TLS handshake failed: {e}");
+                            return;
+                        }
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let service = hyper::service::service_fn(
+                        move |mut req: hyper::Request<hyper::body::Incoming>| {
+                            req.extensions_mut().insert(ConnectInfo(peer_addr));
+                            let mut svc = app.clone();
+                            async move { svc.call(req).await }
+                        },
+                    );
+                    if let Err(e) = HyperBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, service)
+                        .await
+                    {
+                        warn!(%peer_addr, "UI TLS HTTP error: {e}");
+                    }
+                });
+            }
+        })
+    } else {
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            {
+                warn!("UI server exited: {e}");
+            }
+        })
+    };
 
-    Ok(UiServerHandle { local_addr, task })
+    Ok(UiServerHandle {
+        local_addr,
+        tls_enabled,
+        task,
+    })
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -116,7 +191,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn check_auth(state: &UiState, headers: &HeaderMap) -> Result<(), StatusCode> {
+fn check_auth(
+    state: &UiState,
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
     let Some(expected) = &state.config.ui.api_token else {
         return Ok(());
     };
@@ -127,10 +206,24 @@ fn check_auth(state: &UiState, headers: &HeaderMap) -> Result<(), StatusCode> {
     if let Some(tok) = provided
         && constant_time_eq(tok.as_bytes(), expected.as_bytes())
     {
-        Ok(())
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
+        return Ok(());
     }
+    if let Some(ConnectInfo(addr)) = extensions.get::<ConnectInfo<SocketAddr>>() {
+        let rl = state.auth_limiter.check(addr.ip());
+        if !rl.allowed {
+            let mut hdrs = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(&rl.retry_after_secs.to_string()) {
+                hdrs.insert("retry-after", v);
+            }
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                hdrs,
+                "Too many failed authentication attempts",
+            )
+                .into_response());
+        }
+    }
+    Err(StatusCode::UNAUTHORIZED.into_response())
 }
 
 async fn serve_index() -> Response {
@@ -148,15 +241,18 @@ pub fn current_rss_mb() -> Option<f64> {
     Some(((bytes as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0)
 }
 
-async fn api_overview(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&state, &headers) {
-        return code.into_response();
+async fn api_overview(
+    State(state): State<UiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &extensions, &headers) {
+        return resp;
     }
     let stats = match state.ledger.stats() {
         Ok(s) => s,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    // O(1) cached chain verification report to avoid O(N) full-table scan on every poll
     let chain = state
         .last_chain_report
         .read()
@@ -175,6 +271,10 @@ async fn api_overview(State(state): State<UiState>, headers: HeaderMap) -> Respo
         "version": env!("CARGO_PKG_VERSION"),
         "node_id": state.config.node_id,
         "rss_mb": current_rss_mb(),
+        "tls": {
+            "as2": state.config.as2.tls.is_some(),
+            "ui": state.config.ui.tls.is_some(),
+        },
         "endpoints": {
             "sftp": if state.config.sftp.enabled { Some(&state.config.sftp.listen_addr) } else { None },
             "as2": if state.config.as2.enabled { Some(format!("{}{}", state.config.as2.listen_addr, state.config.as2.endpoint_path)) } else { None },
@@ -197,11 +297,12 @@ struct AuditQuery {
 
 async fn api_audit_list(
     State(state): State<UiState>,
+    extensions: Extensions,
     headers: HeaderMap,
     Query(q): Query<AuditQuery>,
 ) -> Response {
-    if let Err(code) = check_auth(&state, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_auth(&state, &extensions, &headers) {
+        return resp;
     }
     let limit = q.limit.unwrap_or(100).min(500);
     let proto = q.protocol.as_deref().filter(|s| !s.is_empty());
@@ -212,27 +313,40 @@ async fn api_audit_list(
     }
 }
 
-async fn api_audit_verify(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&state, &headers) {
-        return code.into_response();
+async fn api_audit_verify(
+    State(state): State<UiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &extensions, &headers) {
+        return resp;
     }
-    match state.ledger.verify_chain() {
-        Ok(report) => {
+    // Offload full-chain cryptographic verification off Tokio I/O workers
+    let ledger = state.ledger.clone();
+    match tokio::task::spawn_blocking(move || ledger.verify_chain()).await {
+        Ok(Ok(report)) => {
             if let Ok(mut guard) = state.last_chain_report.write() {
                 *guard = report.clone();
             }
             Json(report).into_response()
         }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
-async fn api_compliance_export(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&state, &headers) {
-        return code.into_response();
+async fn api_compliance_export(
+    State(state): State<UiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &extensions, &headers) {
+        return resp;
     }
-    match state.ledger.export_compliance_bundle(&state.config.node_id) {
-        Ok(bundle) => {
+    let ledger = state.ledger.clone();
+    let node_id = state.config.node_id.clone();
+    match tokio::task::spawn_blocking(move || ledger.export_compliance_bundle(&node_id)).await {
+        Ok(Ok(bundle)) => {
             let body = serde_json::to_string_pretty(&bundle).unwrap_or_default();
             (
                 StatusCode::OK,
@@ -247,6 +361,7 @@ async fn api_compliance_export(State(state): State<UiState>, headers: HeaderMap)
             )
                 .into_response()
         }
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -264,9 +379,13 @@ struct PartnerView {
     certificate: Option<CertificateInfo>,
 }
 
-async fn api_partners(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&state, &headers) {
-        return code.into_response();
+async fn api_partners(
+    State(state): State<UiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &extensions, &headers) {
+        return resp;
     }
     let list: Vec<PartnerView> = state
         .config
@@ -293,9 +412,13 @@ async fn api_partners(State(state): State<UiState>, headers: HeaderMap) -> Respo
     Json(list).into_response()
 }
 
-async fn api_workflows(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    if let Err(code) = check_auth(&state, &headers) {
-        return code.into_response();
+async fn api_workflows(
+    State(state): State<UiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &extensions, &headers) {
+        return resp;
     }
     let runs = state.ledger.list_workflow_runs(50).unwrap_or_default();
     Json(serde_json::json!({
@@ -313,11 +436,12 @@ struct MigrateApiRequest {
 
 async fn api_migrate(
     State(state): State<UiState>,
+    extensions: Extensions,
     headers: HeaderMap,
     Json(req): Json<MigrateApiRequest>,
 ) -> Response {
-    if let Err(code) = check_auth(&state, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_auth(&state, &extensions, &headers) {
+        return resp;
     }
     match openmft_migrate::migrate_xml(req.vendor, &req.xml) {
         Ok(res) => Json(serde_json::json!({
@@ -336,11 +460,12 @@ struct EdiInspectRequest {
 
 async fn api_edi_inspect(
     State(state): State<UiState>,
+    extensions: Extensions,
     headers: HeaderMap,
     Json(req): Json<EdiInspectRequest>,
 ) -> Response {
-    if let Err(code) = check_auth(&state, &headers) {
-        return code.into_response();
+    if let Err(resp) = check_auth(&state, &extensions, &headers) {
+        return resp;
     }
     let res = openmft_edi::inspect_edi(req.payload.as_bytes());
     Json(res).into_response()

@@ -1,0 +1,50 @@
+[package]
+name = "openmft-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+openmft-as2 = { path = "../crates/openmft-as2" }
+openmft-crypto = { path = "../crates/openmft-crypto" }
+openmft-edi = { path = "../crates/openmft-edi" }
+openmft-migrate = { path = "../crates/openmft-migrate" }
+
+[[bin]]
+name = "fuzz_edi_parser"
+path = "fuzz_targets/fuzz_edi_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_as2_mime"
+path = "fuzz_targets/fuzz_as2_mime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cms_parser"
+path = "fuzz_targets/fuzz_cms_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pgp_parser"
+path = "fuzz_targets/fuzz_pgp_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_migrate_xml"
+path = "fuzz_targets/fuzz_migrate_xml.rs"
+test = false
+doc = false
+bench = false

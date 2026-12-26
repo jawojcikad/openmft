@@ -24,3 +24,17 @@ jobs:
         run: |
           cargo build --release --bin openmft
           ls -lh target/release/openmft
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz
+      - name: Run 60s LibFuzzer pass per parser target
+        run: |
+          for t in fuzz_edi_parser fuzz_as2_mime fuzz_cms_parser fuzz_pgp_parser fuzz_migrate_xml; do
+            cargo +nightly fuzz run "$t" -- -max_total_time=60
+          done

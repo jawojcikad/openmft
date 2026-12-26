@@ -2,8 +2,8 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use openmft_as2::{As2SendRequest, send_as2_message, start_as2_server};
 use openmft_core::{
-    AuditLedger, EventBus, OpenMftConfig, PartnerConfig, RetryPolicy, WorkflowConfig, WorkflowStep,
-    WorkflowTrigger, config,
+    AuditLedger, EventBus, OpenMftConfig, PartnerConfig, RetryPolicy, TlsConfig, WorkflowConfig,
+    WorkflowStep, WorkflowTrigger, config,
 };
 use openmft_crypto::{cms_ops, pgp_ops, x509_ops};
 use openmft_migrate::{LegacyVendor, migrate_xml};
@@ -67,6 +67,7 @@ async fn e2e_sftp_chroot_auth_and_pgp_workflow() {
         as2_id: None,
         as2_url: None,
         as2_cert_path: None,
+        as2_ca_cert_path: None,
         as2_sign: false,
         as2_encrypt: false,
         as2_request_signed_mdn: false,
@@ -255,6 +256,7 @@ async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
         as2_id: Some("SENDER_PARTNER".into()),
         as2_url: None,
         as2_cert_path: Some(partner_cert.clone()),
+        as2_ca_cert_path: None,
         as2_sign: true,
         as2_encrypt: true,
         as2_request_signed_mdn: true,
@@ -285,6 +287,7 @@ async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
         as2_id: Some("OPENMFT_HUB".into()),
         as2_url: Some(format!("http://{}/as2", as2_srv.local_addr)),
         as2_cert_path: Some(hub_cert),
+        as2_ca_cert_path: None,
         as2_sign: true,
         as2_encrypt: true,
         as2_request_signed_mdn: true,
@@ -538,6 +541,7 @@ async fn real_interop_with_openssh_sftp_cli_publickey() {
         as2_id: None,
         as2_url: None,
         as2_cert_path: None,
+        as2_ca_cert_path: None,
         as2_sign: false,
         as2_encrypt: false,
         as2_request_signed_mdn: false,
@@ -605,6 +609,270 @@ async fn real_interop_with_openssh_sftp_cli_publickey() {
     assert!(ledger.verify_chain().unwrap().valid);
 
     sftp_srv.task.abort();
+}
+
+#[tokio::test]
+async fn e2e_native_https_tls13_as2_and_ui_plus_rate_limiting() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Generate RFC 5280 2-tier PKI (Root CA + signed End-Entity Leaf TLS cert for 127.0.0.1 & localhost)
+    let ip_loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let hub_tls = x509_ops::generate_ca_signed_tls_cert(
+        "localhost",
+        &["localhost"],
+        &[ip_loopback],
+        365,
+    )
+    .unwrap();
+    let partner_id = x509_ops::generate_self_signed_rsa_cert("partner.tls.local", 365).unwrap();
+
+    let hub_ca = root.join("hub_ca.crt.pem");
+    let hub_cert = root.join("hub_tls.crt.pem");
+    let hub_key = root.join("hub_tls.key.pem");
+    let partner_cert = root.join("partner.crt.pem");
+    let partner_key = root.join("partner.key.pem");
+    std::fs::write(&hub_ca, &hub_tls.ca_cert_pem).unwrap();
+    std::fs::write(&hub_cert, &hub_tls.cert_pem).unwrap();
+    std::fs::write(&hub_key, &hub_tls.key_pem).unwrap();
+    std::fs::write(&partner_cert, &partner_id.cert_pem).unwrap();
+    std::fs::write(&partner_key, &partner_id.key_pem).unwrap();
+
+    let mut cfg = OpenMftConfig {
+        data_dir: root.to_path_buf(),
+        database_path: root.join("tls_audit.db"),
+        ..Default::default()
+    };
+    cfg.as2.listen_addr = "127.0.0.1:0".into();
+    cfg.as2.local_as2_id = "OPENMFT_TLS_HUB".into();
+    cfg.as2.cert_path = hub_cert.clone();
+    cfg.as2.key_path = hub_key.clone();
+    cfg.as2.inbox_dir = root.join("tls_inbox");
+    cfg.as2.require_signature = true;
+    cfg.as2.require_encryption = true;
+    cfg.as2.rate_limit_per_min = 60;
+    cfg.as2.rate_limit_burst = 2;
+    cfg.as2.tls = Some(TlsConfig {
+        cert_path: hub_cert.clone(),
+        key_path: hub_key.clone(),
+        min_tls13: true,
+    });
+    cfg.ui.listen_addr = "127.0.0.1:0".into();
+    cfg.ui.api_token = Some("tls-ui-secret".into());
+    cfg.ui.auth_rate_limit_per_min = 60;
+    cfg.ui.auth_rate_limit_burst = 2;
+    cfg.ui.tls = Some(TlsConfig {
+        cert_path: hub_cert.clone(),
+        key_path: hub_key.clone(),
+        min_tls13: true,
+    });
+    cfg.partners.push(PartnerConfig {
+        id: "tls_sender".into(),
+        name: "TLS Partner".into(),
+        enabled: true,
+        as2_id: Some("TLS_PARTNER_AS2".into()),
+        as2_url: None,
+        as2_cert_path: Some(partner_cert.clone()),
+        as2_ca_cert_path: None,
+        as2_sign: true,
+        as2_encrypt: true,
+        as2_request_signed_mdn: true,
+        sftp_username: None,
+        sftp_password_hash: None,
+        sftp_authorized_keys: Vec::new(),
+        sftp_home_subdir: None,
+        pgp_public_key_path: None,
+        pgp_secret_key_path: None,
+    });
+
+    let cfg = Arc::new(cfg);
+    let ledger = AuditLedger::open(&cfg.database_path).unwrap();
+    let events = EventBus::default();
+    let as2_srv = start_as2_server(cfg.clone(), ledger.clone(), events)
+        .await
+        .unwrap();
+    let ui_srv = start_ui_server(cfg.clone(), ledger.clone()).await.unwrap();
+    assert!(as2_srv.tls_enabled);
+    assert!(ui_srv.tls_enabled);
+
+    // 1. Send signed + encrypted AS2 message over native HTTPS (TLS 1.3) trusting ONLY hub_cert!
+    let mut sender_cfg = OpenMftConfig::default();
+    sender_cfg.as2.local_as2_id = "TLS_PARTNER_AS2".into();
+    sender_cfg.as2.cert_path = partner_cert;
+    sender_cfg.as2.key_path = partner_key;
+
+    let hub_target = PartnerConfig {
+        id: "hub_tls".into(),
+        name: "Hub TLS".into(),
+        enabled: true,
+        as2_id: Some("OPENMFT_TLS_HUB".into()),
+        as2_url: Some(format!("https://127.0.0.1:{}/as2", as2_srv.local_addr.port())),
+        as2_cert_path: Some(hub_cert),
+        as2_ca_cert_path: Some(hub_ca),
+        as2_sign: true,
+        as2_encrypt: true,
+        as2_request_signed_mdn: true,
+        sftp_username: None,
+        sftp_password_hash: None,
+        sftp_authorized_keys: Vec::new(),
+        sftp_home_subdir: None,
+        pgp_public_key_path: None,
+        pgp_secret_key_path: None,
+    };
+
+    let out = send_as2_message(
+        &sender_cfg,
+        &hub_target,
+        As2SendRequest {
+            filename: "tls_po.x12".into(),
+            content_type: "application/edi-x12".into(),
+            payload: SAMPLE_X12_850.to_vec(),
+            subject: Some("TLS 1.3 AS2 Test".into()),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.http_status, 200);
+    assert!(out.mic_matched);
+    assert!(out.mdn_signature_verified);
+
+    // 2. Verify AS2 per-IP rate limiting returns 429 Too Many Requests + Retry-After
+    let ca_cert = reqwest::Certificate::from_pem(hub_tls.ca_cert_pem.as_bytes()).unwrap();
+    let https = reqwest::Client::builder()
+        .add_root_certificate(ca_cert)
+        .build()
+        .unwrap();
+    let as2_https_url = format!("https://127.0.0.1:{}/as2", as2_srv.local_addr.port());
+    // Burst was 2; request #1 already used 1 token, #2 uses 2nd token, #3 must hit 429
+    let _ = https.post(&as2_https_url).body("x").send().await.unwrap();
+    let limited = https.post(&as2_https_url).body("x").send().await.unwrap();
+    assert_eq!(limited.status().as_u16(), 429);
+    assert!(limited.headers().contains_key("retry-after"));
+
+    // 3. Verify Web Ops UI over native HTTPS TLS 1.3 + auth brute-force rate limiting (429)
+    let ui_base = format!("https://127.0.0.1:{}", ui_srv.local_addr.port());
+    let ok_ov: serde_json::Value = https
+        .get(format!("{ui_base}/api/overview"))
+        .header("Authorization", "Bearer tls-ui-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_ov["tls"]["as2"], true);
+    assert_eq!(ok_ov["tls"]["ui"], true);
+
+    // Exhaust failed auth burst (2) -> 3rd bad token gets 429 Too Many Requests
+    assert_eq!(
+        https
+            .get(format!("{ui_base}/api/overview"))
+            .header("Authorization", "Bearer wrong1")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        https
+            .get(format!("{ui_base}/api/overview"))
+            .header("Authorization", "Bearer wrong2")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        https
+            .get(format!("{ui_base}/api/overview"))
+            .header("Authorization", "Bearer wrong3")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        429
+    );
+
+    as2_srv.task.abort();
+    ui_srv.task.abort();
+}
+
+#[test]
+fn fuzz_smoke_all_untrusted_parsers_never_panic() {
+    let x509 = x509_ops::generate_self_signed_rsa_cert("fuzz.smoke.local", 365).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let cert_path = tmp.path().join("c.pem");
+    let key_path = tmp.path().join("k.pem");
+    std::fs::write(&cert_path, &x509.cert_pem).unwrap();
+    std::fs::write(&key_path, &x509.key_pem).unwrap();
+    let cert = x509_ops::load_certificate(&cert_path).unwrap();
+    let key = x509_ops::load_rsa_private_key(&key_path).unwrap();
+
+    // Seed corpus + deterministic PRNG mutations (1,500+ adversarial inputs)
+    let seeds: &[&[u8]] = &[
+        b"",
+        b"\x00\xff\xfe\xfd",
+        b"UNA\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac",
+        b"ISA*********************************************************************************************************",
+        b"UNB+UNOA:3+A+B'UNH+1'UNT+'UNZ+'",
+        b"Content-Disposition: attachment; filename=\"a\r\nb\";;;;\r\n\r\n====",
+        b"\x30\x82\x00\x05\x06\x09\x2a\x86\x48",
+        b"-----BEGIN PGP MESSAGE-----\n\ngarbage\n-----END PGP MESSAGE-----",
+        b"<project><sftp><put/><as2><send/></as2></sftp><unknown/></project>",
+        b"<Settings><Hosts><AS2/><SFTP/></Hosts><Tasks><Task><Source/><Schedule/><Process/><Destination/></Task></Tasks></Settings>",
+        SAMPLE_EDIFACT,
+        SAMPLE_X12_850,
+    ];
+
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let next_u64 = |s: &mut u64| -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    };
+
+    for i in 0..300usize {
+        let base = seeds[i % seeds.len()];
+        let mut buf = base.to_vec();
+        // Mutate length / random bytes deterministically
+        let mut_len = (next_u64(&mut state) % 128) as usize;
+        if buf.is_empty() || i % 3 == 0 {
+            buf.resize(mut_len, 0);
+            for b in &mut buf {
+                *b = (next_u64(&mut state) & 0xff) as u8;
+            }
+        } else {
+            let pos = (next_u64(&mut state) as usize) % buf.len();
+            buf[pos] ^= (next_u64(&mut state) & 0xff) as u8;
+            if i % 5 == 0 {
+                buf.truncate(pos);
+            }
+        }
+
+        // Exercise all 5 untrusted parsers — none may panic!
+        let _ = openmft_edi::inspect_edi(&buf);
+        let _ = openmft_as2::mime::extract_payload_from_mime_entity(&buf);
+        let _ = openmft_as2::mime::parse_mdn(
+            "multipart/report; report-type=disposition-notification; boundary=\"b\"",
+            &buf,
+            None,
+        );
+        let _ = cms_ops::cms_decrypt(&buf, &key);
+        let _ = cms_ops::cms_verify_detached(b"data", &buf, &cert);
+        let _ = pgp_ops::parse_public_key(&buf);
+        let _ = pgp_ops::parse_secret_key(&buf);
+        if let Ok(s) = std::str::from_utf8(&buf) {
+            let _ = migrate_xml(LegacyVendor::GoAnywhere, s);
+            let _ = migrate_xml(LegacyVendor::MoveIt, s);
+        }
+    }
 }
 
 #[test]

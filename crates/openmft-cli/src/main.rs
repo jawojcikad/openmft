@@ -379,6 +379,7 @@ fn cmd_init(dir: PathBuf) -> Result<()> {
         as2_id: Some("ACME_RETAIL_AS2".into()),
         as2_url: Some("http://127.0.0.1:8080/as2".into()),
         as2_cert_path: Some(partner_cert),
+        as2_ca_cert_path: None,
         as2_sign: true,
         as2_encrypt: true,
         as2_request_signed_mdn: true,

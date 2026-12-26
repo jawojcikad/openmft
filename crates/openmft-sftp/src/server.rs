@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, anyhow};
-use openmft_core::{AuditLedger, EventBus, MftEvent, NewAuditEvent, OpenMftConfig, config};
+use openmft_core::{
+    AuditLedger, EventBus, IpRateLimiter, MftEvent, NewAuditEvent, OpenMftConfig, config,
+};
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
@@ -35,6 +37,7 @@ struct SftpServerState {
     ledger: AuditLedger,
     events: EventBus,
     active_connections: Arc<AtomicUsize>,
+    auth_limiter: IpRateLimiter,
 }
 
 impl russh::server::Server for SftpServerState {
@@ -85,26 +88,54 @@ impl russh::server::Handler for SshSessionHandler {
             });
         }
         let peer = self.peer_addr.map(|a| a.to_string()).unwrap_or_default();
-        if let Some(partner) = self.state.config.find_partner_by_sftp_user(user)
+        if let Some(addr) = self.peer_addr {
+            let rl = self.state.auth_limiter.check(addr.ip());
+            if !rl.allowed {
+                let _ = self.state.ledger.record(NewAuditEvent {
+                    protocol: "sftp".into(),
+                    action: "auth_rate_limited".into(),
+                    direction: "inbound".into(),
+                    partner_id: None,
+                    filename: None,
+                    bytes: None,
+                    sha256: None,
+                    mic: None,
+                    mdn_status: None,
+                    status: "rejected".into(),
+                    detail: serde_json::json!({"method": "password", "user": user, "peer": peer, "retry_after_secs": rl.retry_after_secs}),
+                });
+                return Ok(Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                });
+            }
+        }
+        if let Some(partner) = self.state.config.find_partner_by_sftp_user(user).cloned()
             && partner.enabled
-            && let Some(hash) = &partner.sftp_password_hash
-            && config::verify_password(password, hash)
+            && let Some(hash) = partner.sftp_password_hash.clone()
         {
-            self.authenticated_partner = Some(partner.clone());
-            let _ = self.state.ledger.record(NewAuditEvent {
-                protocol: "sftp".into(),
-                action: "auth_success".into(),
-                direction: "inbound".into(),
-                partner_id: Some(partner.id.clone()),
-                filename: None,
-                bytes: None,
-                sha256: None,
-                mic: None,
-                mdn_status: None,
-                status: "ok".into(),
-                detail: serde_json::json!({"method": "password", "user": user, "peer": peer}),
-            });
-            return Ok(Auth::Accept);
+            let pw_owned = password.to_string();
+            // Offload CPU-intensive Argon2id verification off the Tokio I/O worker threads
+            let verified = tokio::task::spawn_blocking(move || config::verify_password(&pw_owned, &hash))
+                .await
+                .unwrap_or(false);
+            if verified {
+                self.authenticated_partner = Some(partner.clone());
+                let _ = self.state.ledger.record(NewAuditEvent {
+                    protocol: "sftp".into(),
+                    action: "auth_success".into(),
+                    direction: "inbound".into(),
+                    partner_id: Some(partner.id.clone()),
+                    filename: None,
+                    bytes: None,
+                    sha256: None,
+                    mic: None,
+                    mdn_status: None,
+                    status: "ok".into(),
+                    detail: serde_json::json!({"method": "password", "user": user, "peer": peer}),
+                });
+                return Ok(Auth::Accept);
+            }
         }
 
         let _ = self.state.ledger.record(NewAuditEvent {
@@ -167,6 +198,28 @@ impl russh::server::Handler for SshSessionHandler {
             });
         }
         let peer = self.peer_addr.map(|a| a.to_string()).unwrap_or_default();
+        if let Some(addr) = self.peer_addr {
+            let rl = self.state.auth_limiter.check(addr.ip());
+            if !rl.allowed {
+                let _ = self.state.ledger.record(NewAuditEvent {
+                    protocol: "sftp".into(),
+                    action: "auth_rate_limited".into(),
+                    direction: "inbound".into(),
+                    partner_id: None,
+                    filename: None,
+                    bytes: None,
+                    sha256: None,
+                    mic: None,
+                    mdn_status: None,
+                    status: "rejected".into(),
+                    detail: serde_json::json!({"method": "publickey", "user": user, "peer": peer, "retry_after_secs": rl.retry_after_secs}),
+                });
+                return Ok(Auth::Reject {
+                    proceed_with_methods: None,
+                    partial_success: false,
+                });
+            }
+        }
         if let Some(partner) = self.state.config.find_partner_by_sftp_user(user)
             && partner.enabled
         {
@@ -775,11 +828,16 @@ pub async fn start_sftp_server(
     let local_addr = listener.local_addr()?;
     info!(%local_addr, "OpenMFT SFTP server listening");
 
+    let auth_limiter = IpRateLimiter::new(
+        config.sftp.auth_rate_limit_per_min,
+        config.sftp.auth_rate_limit_burst,
+    );
     let mut server = SftpServerState {
         config,
         ledger,
         events,
         active_connections: Arc::new(AtomicUsize::new(0)),
+        auth_limiter,
     };
 
     let task = tokio::spawn(async move {

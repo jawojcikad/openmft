@@ -243,6 +243,7 @@ pub fn convert_goanywhere_xml(xml: &str) -> Result<MigrationResult> {
                                 as2_id: attrs.get("as2To").cloned().or(Some(resource)),
                                 as2_url: attrs.get("url").cloned(),
                                 as2_cert_path: attrs.get("certFile").map(PathBuf::from),
+                                as2_ca_cert_path: None,
                                 as2_sign: attrs
                                     .get("sign")
                                     .map(|v| v.eq_ignore_ascii_case("true"))

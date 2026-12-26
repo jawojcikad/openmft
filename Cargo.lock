@@ -1388,6 +1388,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hash2curve"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1522,7 +1541,9 @@ checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -2241,6 +2262,8 @@ dependencies = [
  "chrono",
  "hex",
  "http",
+ "hyper",
+ "hyper-util",
  "openmft-core",
  "openmft-crypto",
  "openmft-edi",
@@ -2251,6 +2274,8 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "tower",
  "tracing",
  "uuid",
 ]
@@ -2326,12 +2351,15 @@ dependencies = [
  "pkcs8",
  "rand",
  "rsa",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "sha2",
  "signature",
  "spki",
  "tempfile",
  "thiserror",
+ "tokio-rustls",
  "x509-cert",
  "zeroize",
 ]
@@ -2387,6 +2415,8 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "hyper",
+ "hyper-util",
  "openmft-core",
  "openmft-crypto",
  "openmft-edi",
@@ -2397,6 +2427,8 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tokio",
+ "tokio-rustls",
+ "tower",
  "tower-http",
  "tracing",
 ]
@@ -3182,6 +3214,7 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
+ "aws-lc-rs",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -3206,6 +3239,7 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -3822,6 +3856,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

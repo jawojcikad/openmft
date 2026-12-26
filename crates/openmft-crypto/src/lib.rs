@@ -1,5 +1,6 @@
 pub mod cms_ops;
 pub mod pgp_ops;
+pub mod tls_ops;
 pub mod x509_ops;
 
 pub use rsa::PrivateKey as RsaPrivateKey;

@@ -43,48 +43,68 @@ pub async fn send_as2_message(
     let message_id = format!("<{}.{}@openmft>", Uuid::new_v4(), config.as2.local_as2_id);
     let payload_sha256 = sha256_hex(&req.payload);
 
-    // 1. Canonical MIME payload entity
-    let entity = mime::build_payload_mime_entity(&req.content_type, &req.filename, &req.payload);
-    let expected_mic = if partner.as2_sign || partner.as2_encrypt {
-        mime::compute_mic_sha256(&entity)
-    } else {
-        mime::compute_mic_sha256(&req.payload)
-    };
-
-    // 2. Optional S/MIME signing
-    let (mut wire_ct, mut wire_body) = if partner.as2_sign {
-        let cert = x509_ops::load_certificate(&config.as2.cert_path)
-            .context("load local AS2 cert for signing")?;
-        let key = x509_ops::load_rsa_private_key(&config.as2.key_path)
-            .context("load local AS2 key for signing")?;
-        mime::build_multipart_signed(&entity, &cert, &key)?
-    } else {
-        (req.content_type.clone(), req.payload.clone())
-    };
-
-    // 3. Optional CMS encryption (wrapping signed or plain MIME entity)
-    if partner.as2_encrypt {
-        let cert_path = partner
-            .as2_cert_path
-            .as_ref()
-            .ok_or_else(|| anyhow!("partner '{}' missing as2_cert_path for encryption", partner.id))?;
-        let pcert = x509_ops::load_certificate(cert_path)?;
-        let inner_mime = if partner.as2_sign {
-            let mut m = format!("Content-Type: {wire_ct}\r\n\r\n").into_bytes();
-            m.extend_from_slice(&wire_body);
-            m
+    // Offload outbound CMS signing & encryption off Tokio I/O workers
+    let cfg_cert_path = config.as2.cert_path.clone();
+    let cfg_key_path = config.as2.key_path.clone();
+    let partner_clone = partner.clone();
+    let req_clone = req.clone();
+    let (expected_mic, wire_ct, wire_body) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let entity = mime::build_payload_mime_entity(
+            &req_clone.content_type,
+            &req_clone.filename,
+            &req_clone.payload,
+        );
+        let expected_mic = if partner_clone.as2_sign || partner_clone.as2_encrypt {
+            mime::compute_mic_sha256(&entity)
         } else {
-            entity.clone()
+            mime::compute_mic_sha256(&req_clone.payload)
         };
-        wire_body = cms_ops::cms_encrypt(&inner_mime, &pcert)?;
-        wire_ct = "application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m".to_string();
-    }
 
-    let client = reqwest::Client::builder()
+        let (mut wire_ct, mut wire_body) = if partner_clone.as2_sign {
+            let cert = x509_ops::load_certificate(&cfg_cert_path)
+                .context("load local AS2 cert for signing")?;
+            let key = x509_ops::load_rsa_private_key(&cfg_key_path)
+                .context("load local AS2 key for signing")?;
+            mime::build_multipart_signed(&entity, &cert, &key)?
+        } else {
+            (req_clone.content_type.clone(), req_clone.payload.clone())
+        };
+
+        if partner_clone.as2_encrypt {
+            let cert_path = partner_clone.as2_cert_path.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "partner '{}' missing as2_cert_path for encryption",
+                    partner_clone.id
+                )
+            })?;
+            let pcert = x509_ops::load_certificate(cert_path)?;
+            let inner_mime = if partner_clone.as2_sign {
+                let mut m = format!("Content-Type: {wire_ct}\r\n\r\n").into_bytes();
+                m.extend_from_slice(&wire_body);
+                m
+            } else {
+                entity
+            };
+            wire_body = cms_ops::cms_encrypt(&inner_mime, &pcert)?;
+            wire_ct = "application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m".to_string();
+        }
+        Ok((expected_mic, wire_ct, wire_body))
+    })
+    .await
+    .context("AS2 outbound crypto worker join failed")??;
+
+    let mut client_builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .context("build AS2 HTTP client")?;
+        .timeout(std::time::Duration::from_secs(60));
+    if let Some(ca_path) = &partner.as2_ca_cert_path {
+        let ca_pem = tokio::fs::read(ca_path)
+            .await
+            .with_context(|| format!("failed to read partner CA cert {:?}", ca_path))?;
+        let ca_cert = reqwest::Certificate::from_pem(&ca_pem)
+            .with_context(|| format!("invalid partner CA cert PEM {:?}", ca_path))?;
+        client_builder = client_builder.add_root_certificate(ca_cert);
+    }
+    let client = client_builder.build().context("build AS2 HTTP client")?;
     let mut http_req = client
         .post(partner_url)
         .header("AS2-Version", "1.2")
@@ -140,11 +160,15 @@ pub async fn send_as2_message(
         return Err(anyhow!("AS2 partner returned HTTP {status_code}: {err_text}"));
     }
 
-    let partner_cert = partner
-        .as2_cert_path
-        .as_ref()
-        .and_then(|p| x509_ops::load_certificate(p).ok());
-    let parsed_mdn = mime::parse_mdn(&resp_ct, &resp_body, partner_cert.as_ref())?;
+    let pcert_path = partner.as2_cert_path.clone();
+    let parsed_mdn = tokio::task::spawn_blocking(move || {
+        let partner_cert = pcert_path
+            .as_ref()
+            .and_then(|p| x509_ops::load_certificate(p).ok());
+        mime::parse_mdn(&resp_ct, &resp_body, partner_cert.as_ref())
+    })
+    .await
+    .context("AS2 MDN verification worker join failed")??;
     let mic_matched = parsed_mdn.received_mic.as_deref() == Some(expected_mic.as_str());
 
     if !parsed_mdn.is_processed {

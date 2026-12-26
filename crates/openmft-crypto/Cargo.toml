@@ -20,11 +20,14 @@ pgp = "0.23.1"
 pkcs8 = { version = "0.11", features = ["pem", "std"] }
 rand.workspace = true
 rsa = { version = "0.10", features = ["pkcs1v15", "std"] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 sha2.workspace = true
 signature = { version = "3", features = ["digest", "alloc"] }
 spki = { version = "0.8", features = ["alloc", "std"] }
 thiserror.workspace = true
+tokio-rustls.workspace = true
 x509-cert = { version = "0.3", features = ["builder", "pem", "std"] }
 zeroize.workspace = true
 
