@@ -125,6 +125,19 @@ enum KeygenKind {
         #[arg(long)]
         out_prefix: PathBuf,
     },
+    /// Generate an RFC 5280 2-tier PKI (Root CA + signed TLS server leaf cert with DNS/IP SANs)
+    Tls {
+        #[arg(long)]
+        cn: String,
+        #[arg(long = "san-dns")]
+        san_dns: Vec<String>,
+        #[arg(long = "san-ip")]
+        san_ip: Vec<std::net::IpAddr>,
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        #[arg(long)]
+        out_prefix: PathBuf,
+    },
     /// Hash a partner SFTP password using Argon2id
     PasswordHash { password: String },
 }
@@ -226,6 +239,12 @@ async fn main() -> Result<()> {
         }
         Commands::Audit { action } => match action {
             AuditAction::Verify { db } => {
+                if !db.exists() {
+                    return Err(anyhow!(
+                        "audit database does not exist: {} (refusing to create an empty ledger)",
+                        db.display()
+                    ));
+                }
                 let ledger = AuditLedger::open(&db)?;
                 let report = ledger.verify_chain()?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -234,6 +253,12 @@ async fn main() -> Result<()> {
                 }
             }
             AuditAction::Export { db, node_id, out } => {
+                if !db.exists() {
+                    return Err(anyhow!(
+                        "audit database does not exist: {}",
+                        db.display()
+                    ));
+                }
                 let ledger = AuditLedger::open(&db)?;
                 let bundle = ledger.export_compliance_bundle(&node_id)?;
                 if let Some(p) = out.parent()
@@ -284,6 +309,34 @@ async fn main() -> Result<()> {
                 println!("Generated X.509 RSA-2048 identity ({})", id.subject);
                 println!("  Cert: {}", cert_path.display());
                 println!("  Key:  {}", key_path.display());
+            }
+            KeygenKind::Tls {
+                cn,
+                san_dns,
+                san_ip,
+                days,
+                out_prefix,
+            } => {
+                let mut dns_refs: Vec<&str> = san_dns.iter().map(|s| s.as_str()).collect();
+                if dns_refs.is_empty() {
+                    dns_refs.push(&cn);
+                }
+                let bundle = x509_ops::generate_ca_signed_tls_cert(&cn, &dns_refs, &san_ip, days)?;
+                let ca_path = PathBuf::from(format!("{}.ca.crt.pem", out_prefix.display()));
+                let cert_path = PathBuf::from(format!("{}.crt.pem", out_prefix.display()));
+                let key_path = PathBuf::from(format!("{}.key.pem", out_prefix.display()));
+                if let Some(p) = cert_path.parent()
+                    && !p.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(p)?;
+                }
+                std::fs::write(&ca_path, &bundle.ca_cert_pem)?;
+                std::fs::write(&cert_path, &bundle.cert_pem)?;
+                std::fs::write(&key_path, &bundle.key_pem)?;
+                println!("Generated RFC 5280 2-tier TLS PKI ({})", bundle.subject);
+                println!("  Root CA: {}", ca_path.display());
+                println!("  Leaf:    {}", cert_path.display());
+                println!("  Key:     {}", key_path.display());
             }
             KeygenKind::PasswordHash { password } => {
                 println!("{}", config::hash_password(&password)?);

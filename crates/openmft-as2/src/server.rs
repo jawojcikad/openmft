@@ -7,15 +7,21 @@ use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::Utc;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use openmft_core::{AuditLedger, EventBus, IpRateLimiter, MftEvent, NewAuditEvent, OpenMftConfig};
 use openmft_crypto::{cms_ops, sha256_hex, tls_ops, x509_ops};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tower::Service;
 use tracing::{info, warn};
+
+const MAX_CONCURRENT_TLS_CONNECTIONS: usize = 512;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct As2State {
@@ -88,6 +94,7 @@ pub async fn start_as2_server(
 
     let task = if let Some(acceptor) = tls_acceptor {
         tokio::spawn(async move {
+            let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_CONNECTIONS));
             loop {
                 let (tcp_stream, peer_addr) = match listener.accept().await {
                     Ok(conn) => conn,
@@ -96,16 +103,29 @@ pub async fn start_as2_server(
                         continue;
                     }
                 };
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    warn!(%peer_addr, "AS2 TLS connection rejected: concurrency cap reached");
+                    drop(tcp_stream);
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let app = app.clone();
                 tokio::spawn(async move {
-                    let tls_stream = match acceptor.accept(tcp_stream).await {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!(%peer_addr, "AS2 TLS handshake failed: {e}");
-                            return;
-                        }
-                    };
+                    let _permit = permit;
+                    let tls_stream =
+                        match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream))
+                            .await
+                        {
+                            Ok(Ok(s)) => s,
+                            Ok(Err(e)) => {
+                                warn!(%peer_addr, "AS2 TLS handshake failed: {e}");
+                                return;
+                            }
+                            Err(_) => {
+                                warn!(%peer_addr, "AS2 TLS handshake timed out");
+                                return;
+                            }
+                        };
                     let io = TokioIo::new(tls_stream);
                     let service = hyper::service::service_fn(
                         move |mut req: hyper::Request<hyper::body::Incoming>| {
@@ -114,10 +134,12 @@ pub async fn start_as2_server(
                             async move { svc.call(req).await }
                         },
                     );
-                    if let Err(e) = HyperBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, service)
-                        .await
-                    {
+                    let mut builder = HyperBuilder::new(TokioExecutor::new());
+                    builder
+                        .http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
+                    if let Err(e) = builder.serve_connection(io, service).await {
                         warn!(%peer_addr, "AS2 TLS HTTP error: {e}");
                     }
                 });

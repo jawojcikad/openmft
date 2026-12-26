@@ -83,6 +83,7 @@
       <span>OpenMFT</span>
       <span class="pill" id="node-badge">loading...</span>
       <span class="pill ok" id="rss-badge">-- MB RSS</span>
+      <span class="pill" id="tls-badge">TLS: --</span>
     </div>
     <div class="row" style="margin:0">
       <span class="pill ok" id="chain-badge">Chain: checking...</span>
@@ -259,6 +260,10 @@
       const ov = await resp.json();
       document.getElementById('node-badge').textContent = `${ov.node_id} v${ov.version}`;
       document.getElementById('rss-badge').textContent = (ov.rss_mb != null ? `${ov.rss_mb} MB RSS` : 'Rust Native');
+      const tb = document.getElementById('tls-badge');
+      const tlsOn = ov.tls && (ov.tls.as2 || ov.tls.ui);
+      tb.textContent = tlsOn ? `TLS: AS2=${ov.tls.as2 ? 'ON' : 'OFF'} UI=${ov.tls.ui ? 'ON' : 'OFF'}` : 'TLS: OFF (proxy/local)';
+      tb.className = 'pill ' + (tlsOn ? 'ok' : 'warn');
       const cb = document.getElementById('chain-badge');
       cb.textContent = ov.chain.valid ? `Chain VERIFIED (${ov.chain.total_events})` : `TAMPERED @ seq ${ov.chain.first_broken_seq}`;
       cb.className = 'pill ' + (ov.chain.valid ? 'ok' : 'err');

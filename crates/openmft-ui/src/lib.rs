@@ -5,7 +5,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use openmft_core::{AuditLedger, ChainVerificationReport, IpRateLimiter, OpenMftConfig};
 use openmft_crypto::tls_ops;
@@ -15,9 +15,15 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tower::Service;
 use tracing::{info, warn};
+
+const MAX_CONCURRENT_UI_TLS: usize = 256;
+const UI_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const UI_HTTP1_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Embed)]
 #[folder = "assets/"]
@@ -61,6 +67,18 @@ pub struct UiServerHandle {
 }
 
 async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
+    // Defense-in-depth CSRF protection: reject cross-site state-changing browser requests
+    if req.method() != axum::http::Method::GET
+        && req.method() != axum::http::Method::HEAD
+        && let Some(site) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+        && site.eq_ignore_ascii_case("cross-site")
+    {
+        return (StatusCode::FORBIDDEN, "Cross-site POST request blocked").into_response();
+    }
+
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -125,6 +143,7 @@ pub async fn start_ui_server(
     let app = ui_router(UiState::new(config, ledger));
     let task = if let Some(acceptor) = tls_acceptor {
         tokio::spawn(async move {
+            let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UI_TLS));
             loop {
                 let (tcp_stream, peer_addr) = match listener.accept().await {
                     Ok(conn) => conn,
@@ -133,13 +152,28 @@ pub async fn start_ui_server(
                         continue;
                     }
                 };
+                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                    warn!(%peer_addr, "UI TLS connection rejected: concurrency cap reached");
+                    drop(tcp_stream);
+                    continue;
+                };
                 let acceptor = acceptor.clone();
                 let app = app.clone();
                 tokio::spawn(async move {
-                    let tls_stream = match acceptor.accept(tcp_stream).await {
-                        Ok(s) => s,
-                        Err(e) => {
+                    let _permit = permit;
+                    let tls_stream = match tokio::time::timeout(
+                        UI_TLS_HANDSHAKE_TIMEOUT,
+                        acceptor.accept(tcp_stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
                             warn!(%peer_addr, "UI TLS handshake failed: {e}");
+                            return;
+                        }
+                        Err(_) => {
+                            warn!(%peer_addr, "UI TLS handshake timed out");
                             return;
                         }
                     };
@@ -151,10 +185,12 @@ pub async fn start_ui_server(
                             async move { svc.call(req).await }
                         },
                     );
-                    if let Err(e) = HyperBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, service)
-                        .await
-                    {
+                    let mut builder = HyperBuilder::new(TokioExecutor::new());
+                    builder
+                        .http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(UI_HTTP1_HEADER_TIMEOUT);
+                    if let Err(e) = builder.serve_connection(io, service).await {
                         warn!(%peer_addr, "UI TLS HTTP error: {e}");
                     }
                 });

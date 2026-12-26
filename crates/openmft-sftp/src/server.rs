@@ -353,6 +353,32 @@ struct ChrootedSftpSession {
     dirs: HashMap<String, OpenDirHandle>,
 }
 
+impl Drop for ChrootedSftpSession {
+    fn drop(&mut self) {
+        // Ensure any upload abandoned mid-transfer without SSH_FXP_CLOSE is audited!
+        for fh in self.files.values() {
+            if fh.written {
+                let _ = self.ledger.record(NewAuditEvent {
+                    protocol: "sftp".into(),
+                    action: "upload_aborted".into(),
+                    direction: "inbound".into(),
+                    partner_id: Some(self.partner_id.clone()),
+                    filename: Some(fh.virtual_path.clone()),
+                    bytes: Some(fh.written_bytes),
+                    sha256: None,
+                    mic: None,
+                    mdn_status: None,
+                    status: "failed".into(),
+                    detail: serde_json::json!({
+                        "reason": "SFTP session closed before SSH_FXP_CLOSE (incomplete upload)",
+                        "local_path": fh.local_path,
+                    }),
+                });
+            }
+        }
+    }
+}
+
 impl ChrootedSftpSession {
     fn new(partner_id: String, jail_root: PathBuf, ledger: AuditLedger, events: EventBus) -> Self {
         Self {
@@ -720,6 +746,9 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
 
     async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
         let (local, vpath) = self.resolve_sandbox_path(&filename.to_string())?;
+        if local == self.jail_root {
+            return Err(StatusCode::PermissionDenied);
+        }
         fs::remove_file(&local)
             .await
             .map_err(|_| StatusCode::NoSuchFile)?;
@@ -756,6 +785,9 @@ impl russh_sftp::server::Handler for ChrootedSftpSession {
     ) -> Result<Status, Self::Error> {
         let (old_local, _) = self.resolve_sandbox_path(&oldpath.to_string())?;
         let (new_local, _) = self.resolve_sandbox_path(&newpath.to_string())?;
+        if old_local == self.jail_root || new_local == self.jail_root {
+            return Err(StatusCode::PermissionDenied);
+        }
         fs::rename(&old_local, &new_local)
             .await
             .map_err(|_| StatusCode::Failure)?;

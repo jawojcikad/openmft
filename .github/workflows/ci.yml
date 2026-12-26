@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 0'
 
 jobs:
   test-and-security:
@@ -14,8 +17,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Install interop tools (GnuPG & OpenSSL)
-        run: sudo apt-get update && sudo apt-get install -y gnupg openssl
+      - name: Install interop & build tools (GnuPG, OpenSSL, OpenSSH, CMake)
+        run: sudo apt-get update && sudo apt-get install -y gnupg openssl openssh-client cmake
       - name: Clippy lint
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run unit & real interoperability tests

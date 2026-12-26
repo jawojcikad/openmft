@@ -764,6 +764,20 @@ async fn e2e_native_https_tls13_as2_and_ui_plus_rate_limiting() {
     assert_eq!(ok_ov["tls"]["as2"], true);
     assert_eq!(ok_ov["tls"]["ui"], true);
 
+    // 3b. Cross-site browser POST CSRF protection must block Sec-Fetch-Site: cross-site with 403
+    assert_eq!(
+        https
+            .post(format!("{ui_base}/api/audit/verify"))
+            .header("Authorization", "Bearer tls-ui-secret")
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+
     // Exhaust failed auth burst (2) -> 3rd bad token gets 429 Too Many Requests
     assert_eq!(
         https
