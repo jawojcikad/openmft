@@ -18,7 +18,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["OpenMFT Contributors"]
-repository = "https://github.com/openmft/openmft"
+repository = "https://github.com/jawojcikad/openmft"
 description = "Security-first, memory-safe Managed File Transfer (SFTP/AS2/EDI) & workflow automation gateway"
 
 [workspace.dependencies]
