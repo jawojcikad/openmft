@@ -286,7 +286,7 @@ async fn main() -> Result<()> {
                     std::fs::create_dir_all(p)?;
                 }
                 std::fs::write(&pub_path, &kp.public_key_armored)?;
-                std::fs::write(&sec_path, &kp.secret_key_armored)?;
+                config::write_secret_file(&sec_path, kp.secret_key_armored.as_bytes())?;
                 println!("Generated OpenPGP keypair (fingerprint: {})", kp.fingerprint);
                 println!("  Public: {}", pub_path.display());
                 println!("  Secret: {}", sec_path.display());
@@ -305,7 +305,7 @@ async fn main() -> Result<()> {
                     std::fs::create_dir_all(p)?;
                 }
                 std::fs::write(&cert_path, &id.cert_pem)?;
-                std::fs::write(&key_path, &id.key_pem)?;
+                config::write_secret_file(&key_path, id.key_pem.as_bytes())?;
                 println!("Generated X.509 RSA-2048 identity ({})", id.subject);
                 println!("  Cert: {}", cert_path.display());
                 println!("  Key:  {}", key_path.display());
@@ -332,7 +332,7 @@ async fn main() -> Result<()> {
                 }
                 std::fs::write(&ca_path, &bundle.ca_cert_pem)?;
                 std::fs::write(&cert_path, &bundle.cert_pem)?;
-                std::fs::write(&key_path, &bundle.key_pem)?;
+                config::write_secret_file(&key_path, bundle.key_pem.as_bytes())?;
                 println!("Generated RFC 5280 2-tier TLS PKI ({})", bundle.subject);
                 println!("  Root CA: {}", ca_path.display());
                 println!("  Leaf:    {}", cert_path.display());
@@ -399,19 +399,19 @@ fn cmd_init(dir: PathBuf) -> Result<()> {
     let local_cert = keys_dir.join("as2_local.crt.pem");
     let local_key = keys_dir.join("as2_local.key.pem");
     std::fs::write(&local_cert, &local_x509.cert_pem)?;
-    std::fs::write(&local_key, &local_x509.key_pem)?;
+    config::write_secret_file(&local_key, local_x509.key_pem.as_bytes())?;
 
     let partner_x509 = x509_ops::generate_self_signed_rsa_cert("acme.partner.local", 365)?;
     let partner_cert = keys_dir.join("acme_partner.crt.pem");
     let partner_key = keys_dir.join("acme_partner.key.pem");
     std::fs::write(&partner_cert, &partner_x509.cert_pem)?;
-    std::fs::write(&partner_key, &partner_x509.key_pem)?;
+    config::write_secret_file(&partner_key, partner_x509.key_pem.as_bytes())?;
 
     let pgp = pgp_ops::generate_keypair("OpenMFT Demo Partner <edi@acme.local>")?;
     let pgp_pub = keys_dir.join("acme.pgp.pub.asc");
     let pgp_sec = keys_dir.join("acme.pgp.sec.asc");
     std::fs::write(&pgp_pub, &pgp.public_key_armored)?;
-    std::fs::write(&pgp_sec, &pgp.secret_key_armored)?;
+    config::write_secret_file(&pgp_sec, pgp.secret_key_armored.as_bytes())?;
 
     let pw_hash = config::hash_password("demo-partner-pass")?;
 

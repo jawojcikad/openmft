@@ -38,7 +38,9 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
 
     let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = reader.read_event_into(&mut buf);
+        let is_empty = matches!(&event, Ok(Event::Empty(_)));
+        match event {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 let attrs = collect_attrs(e);
@@ -46,9 +48,10 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
                 match tag.as_str() {
                     "Settings" | "GlobalParameters" | "Tasks" | "Schedules" | "Frequency"
                     | "Days" => {}
-                    "Hosts" => {
+                    "Hosts" if !is_empty => {
                         in_hosts = true;
                     }
+                    "Hosts" => {}
                     "SFTP" | "SSHFTP" if in_hosts => {
                         total_elements += 1;
                         let id = attrs.get("ID").cloned().unwrap_or_else(|| "sftp_host".into());
@@ -128,12 +131,28 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
                         });
                     }
                     "Task" => {
-                        current_task_name =
-                            Some(attrs.get("Name").cloned().unwrap_or_else(|| "moveit_task".into()));
-                        current_task_enabled = attrs.get("Active").map(|v| v != "0").unwrap_or(true);
-                        pending_source = None;
-                        current_steps.clear();
-                        pending_cron = None;
+                        let task_name = attrs
+                            .get("Name")
+                            .cloned()
+                            .unwrap_or_else(|| "moveit_task".into());
+                        let enabled = attrs.get("Active").map(|v| v != "0").unwrap_or(true);
+                        if is_empty {
+                            workflows.push(WorkflowConfig {
+                                id: slugify(&task_name),
+                                name: task_name,
+                                enabled,
+                                shadow_mode: true,
+                                trigger: WorkflowTrigger::Manual,
+                                steps: Vec::new(),
+                                retry: RetryPolicy::default(),
+                            });
+                        } else {
+                            current_task_name = Some(task_name);
+                            current_task_enabled = enabled;
+                            pending_source = None;
+                            current_steps.clear();
+                            pending_cron = None;
+                        }
                     }
                     "Schedule" if current_task_name.is_some() => {
                         total_elements += 1;
@@ -141,7 +160,14 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
                             .get("EveryMinutes")
                             .and_then(|v| v.parse::<u32>().ok());
                         let cron = if let Some(mins) = interval_mins {
-                            format!("0 */{mins} * * * *")
+                            if (1..=59).contains(&mins) {
+                                format!("0 */{mins} * * * *")
+                            } else {
+                                warnings.push(format!(
+                                    "MOVEit Schedule EveryMinutes='{mins}' out of range 1..=59; defaulted to hourly"
+                                ));
+                                "0 0 * * * *".to_string()
+                            }
                         } else if let Some(time) = attrs.get("StartTime") {
                             let parts: Vec<&str> = time.split(':').collect();
                             let h = parts.first().copied().unwrap_or("6");
@@ -254,6 +280,7 @@ pub fn convert_moveit_xml(xml: &str) -> Result<MigrationResult> {
                                     password: None,
                                     private_key_path: None,
                                     host_key_fingerprint: None,
+                                    allow_insecure_host_key: false,
                                     remote_dir: attrs
                                         .get("Path")
                                         .cloned()

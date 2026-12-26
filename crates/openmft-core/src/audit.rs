@@ -119,6 +119,11 @@ impl AuditLedger {
         }
         let conn = Connection::open(path.as_ref())
             .with_context(|| format!("failed to open audit database {:?}", path.as_ref()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path.as_ref(), std::fs::Permissions::from_mode(0o600));
+        }
         Self::init_conn(conn)
     }
 
@@ -165,6 +170,13 @@ impl AuditLedger {
                 PRIMARY KEY (partner_id, message_id)
             );
 
+            CREATE TABLE IF NOT EXISTS as2_seen_envelopes (
+                partner_id TEXT NOT NULL,
+                envelope_digest TEXT NOT NULL,
+                received_at TEXT NOT NULL,
+                PRIMARY KEY (partner_id, envelope_digest)
+            );
+
             CREATE TABLE IF NOT EXISTS workflow_runs (
                 run_id TEXT PRIMARY KEY,
                 workflow_id TEXT NOT NULL,
@@ -182,6 +194,14 @@ impl AuditLedger {
 
             CREATE INDEX IF NOT EXISTS idx_runs_workflow ON workflow_runs(workflow_id);
             CREATE INDEX IF NOT EXISTS idx_runs_started ON workflow_runs(started_at);
+
+            CREATE TABLE IF NOT EXISTS workflow_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workflow_id TEXT NOT NULL,
+                input_path TEXT NOT NULL,
+                partner_id TEXT,
+                enqueued_at TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(Self {
@@ -288,6 +308,7 @@ impl AuditLedger {
         )?;
 
         let mut expected_prev = GENESIS_HASH.to_string();
+        let mut prev_seq: i64 = 0;
         let mut total_events: u64 = 0;
         let mut head_hash = GENESIS_HASH.to_string();
 
@@ -295,6 +316,21 @@ impl AuditLedger {
         for row_res in rows {
             let ev = row_res?;
             total_events += 1;
+
+            if ev.seq <= prev_seq {
+                return Ok(ChainVerificationReport {
+                    valid: false,
+                    total_events,
+                    first_broken_seq: Some(ev.seq),
+                    reason: Some(format!(
+                        "non-monotonic or invalid seq {} (previous {})",
+                        ev.seq, prev_seq
+                    )),
+                    head_hash,
+                    verified_at: Utc::now().to_rfc3339(),
+                });
+            }
+            prev_seq = ev.seq;
 
             if ev.prev_hash != expected_prev {
                 return Ok(ChainVerificationReport {
@@ -562,6 +598,90 @@ impl AuditLedger {
         Ok(changed == 1)
     }
 
+    /// Release a previously claimed AS2 `(partner_id, message_id)` if durable storage failed,
+    /// allowing the trading partner to safely retry delivery.
+    pub fn release_as2_message_id(&self, partner_id: &str, message_id: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        conn.execute(
+            "DELETE FROM as2_seen_messages WHERE partner_id = ?1 AND message_id = ?2",
+            params![partner_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically claim a canonical cryptographic AS2 envelope digest in an isolated table
+    /// (separate from attacker-controlled `Message-ID` strings).
+    pub fn claim_as2_envelope(&self, partner_id: &str, envelope_digest: &str) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO as2_seen_envelopes (partner_id, envelope_digest, received_at) VALUES (?1, ?2, ?3)",
+            params![partner_id, envelope_digest, Utc::now().to_rfc3339()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Release a previously claimed AS2 cryptographic envelope digest if durable storage failed.
+    pub fn release_as2_envelope(&self, partner_id: &str, envelope_digest: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        conn.execute(
+            "DELETE FROM as2_seen_envelopes WHERE partner_id = ?1 AND envelope_digest = ?2",
+            params![partner_id, envelope_digest],
+        )?;
+        Ok(())
+    }
+
+    /// Enqueue a workflow execution job durably in SQLite so acknowledged SFTP/AS2 transfers
+    /// are never lost under burst load or process restarts.
+    pub fn enqueue_workflow_job(
+        &self,
+        workflow_id: &str,
+        input_path: &str,
+        partner_id: Option<&str>,
+    ) -> Result<i64> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        conn.execute(
+            "INSERT INTO workflow_queue (workflow_id, input_path, partner_id, enqueued_at) VALUES (?1, ?2, ?3, ?4)",
+            params![workflow_id, input_path, partner_id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Atomically pop the oldest pending workflow job from the durable SQLite queue.
+    pub fn dequeue_workflow_job(&self) -> Result<Option<(String, String, Option<String>)>> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(i64, String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT id, workflow_id, input_path, partner_id FROM workflow_queue ORDER BY id ASC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((id, workflow_id, input_path, partner_id)) = row {
+            tx.execute("DELETE FROM workflow_queue WHERE id = ?1", params![id])?;
+            tx.commit()?;
+            Ok(Some((workflow_id, input_path, partner_id)))
+        } else {
+            tx.commit()?;
+            Ok(None)
+        }
+    }
+
     /// Test helper: directly execute SQL (e.g., to simulate database tampering in tests).
     #[doc(hidden)]
     pub fn execute_raw_for_test(&self, sql: &str) -> Result<()> {
@@ -593,6 +713,32 @@ fn map_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> {
     })
 }
 
+fn hash_req_str(hasher: &mut Sha256, val: &str) {
+    hasher.update((val.len() as u64).to_be_bytes());
+    hasher.update(val.as_bytes());
+}
+
+fn hash_opt_str(hasher: &mut Sha256, val: Option<&str>) {
+    match val {
+        None => hasher.update([0u8]),
+        Some(s) => {
+            hasher.update([1u8]);
+            hasher.update((s.len() as u64).to_be_bytes());
+            hasher.update(s.as_bytes());
+        }
+    }
+}
+
+fn hash_opt_u64(hasher: &mut Sha256, val: Option<u64>) {
+    match val {
+        None => hasher.update([0u8]),
+        Some(n) => {
+            hasher.update([1u8]);
+            hasher.update(n.to_be_bytes());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_entry_hash(
     event_id: &str,
@@ -611,25 +757,22 @@ fn compute_entry_hash(
     prev_hash: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    for field in [
-        event_id,
-        timestamp,
-        protocol,
-        action,
-        direction,
-        partner_id.unwrap_or(""),
-        filename.unwrap_or(""),
-        &bytes.map(|b| b.to_string()).unwrap_or_default(),
-        sha256.unwrap_or(""),
-        mic.unwrap_or(""),
-        mdn_status.unwrap_or(""),
-        status,
-        detail_json,
-        prev_hash,
-    ] {
-        hasher.update((field.len() as u64).to_be_bytes());
-        hasher.update(field.as_bytes());
-    }
+    // Domain-separated v2 encoding: distinguishes NULL (0x00) from Some("") (0x01 + 0len)
+    hasher.update(b"openmft-audit-v2:");
+    hash_req_str(&mut hasher, event_id);
+    hash_req_str(&mut hasher, timestamp);
+    hash_req_str(&mut hasher, protocol);
+    hash_req_str(&mut hasher, action);
+    hash_req_str(&mut hasher, direction);
+    hash_opt_str(&mut hasher, partner_id);
+    hash_opt_str(&mut hasher, filename);
+    hash_opt_u64(&mut hasher, bytes);
+    hash_opt_str(&mut hasher, sha256);
+    hash_opt_str(&mut hasher, mic);
+    hash_opt_str(&mut hasher, mdn_status);
+    hash_req_str(&mut hasher, status);
+    hash_req_str(&mut hasher, detail_json);
+    hash_req_str(&mut hasher, prev_hash);
     hex::encode(hasher.finalize())
 }
 
@@ -646,7 +789,7 @@ mod tests {
                     protocol: "as2".into(),
                     action: "receive".into(),
                     direction: "inbound".into(),
-                    partner_id: Some("acme".into()),
+                    partner_id: if i == 2 { None } else { Some("acme".into()) },
                     filename: Some(format!("inv_{i}.edi")),
                     bytes: Some(1024),
                     sha256: Some("abc123".into()),
@@ -662,7 +805,20 @@ mod tests {
         assert!(report.valid);
         assert_eq!(report.total_events, 3);
 
-        // Tamper with row 2 directly in SQLite
+        // Tampering NULL -> "" must be caught by domain-separated Option hashing!
+        ledger
+            .execute_raw_for_test("UPDATE audit_events SET partner_id = '' WHERE seq = 3")
+            .unwrap();
+        let null_tampered = ledger.verify_chain().unwrap();
+        assert!(!null_tampered.valid);
+        assert_eq!(null_tampered.first_broken_seq, Some(3));
+
+        // Restore row 3 and tamper with row 2 bytes
+        ledger
+            .execute_raw_for_test("UPDATE audit_events SET partner_id = NULL WHERE seq = 3")
+            .unwrap();
+        assert!(ledger.verify_chain().unwrap().valid);
+
         ledger
             .execute_raw_for_test("UPDATE audit_events SET bytes = 999999 WHERE seq = 2")
             .unwrap();

@@ -29,7 +29,9 @@ pub fn convert_goanywhere_xml(xml: &str) -> Result<MigrationResult> {
 
     let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = reader.read_event_into(&mut buf);
+        let is_empty = matches!(&event, Ok(Event::Empty(_)));
+        match event {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 let attrs = collect_attrs(e);
@@ -175,15 +177,18 @@ pub fn convert_goanywhere_xml(xml: &str) -> Result<MigrationResult> {
                         });
                     }
                     "sftp" => {
-                        active_sftp_host = attrs
-                            .get("host")
-                            .or_else(|| attrs.get("resourceId"))
-                            .cloned();
-                        active_sftp_port = attrs
-                            .get("port")
-                            .and_then(|p| p.parse().ok())
-                            .unwrap_or(22);
-                        active_sftp_user = attrs.get("user").or_else(|| attrs.get("username")).cloned();
+                        if !is_empty {
+                            active_sftp_host = attrs
+                                .get("host")
+                                .or_else(|| attrs.get("resourceId"))
+                                .cloned();
+                            active_sftp_port = attrs
+                                .get("port")
+                                .and_then(|p| p.parse().ok())
+                                .unwrap_or(22);
+                            active_sftp_user =
+                                attrs.get("user").or_else(|| attrs.get("username")).cloned();
+                        }
                     }
                     "put" => {
                         total_tasks += 1;
@@ -209,10 +214,11 @@ pub fn convert_goanywhere_xml(xml: &str) -> Result<MigrationResult> {
                             password: None,
                             private_key_path: attrs.get("keyFile").map(PathBuf::from),
                             host_key_fingerprint: None,
+                            allow_insecure_host_key: false,
                             remote_dir,
                         });
                         warnings.push(
-                            "GoAnywhere SFTP credentials are not stored in plaintext XML; configure SSH private key or Argon2 secret in OpenMFT".into(),
+                            "GoAnywhere SFTP credentials and SSH host-key fingerprints are not in plaintext XML; configure SSH key & host_key_fingerprint in OpenMFT".into(),
                         );
                     }
                     "get" => {
@@ -234,7 +240,9 @@ pub fn convert_goanywhere_xml(xml: &str) -> Result<MigrationResult> {
                             .cloned()
                             .unwrap_or_else(|| "as2_partner".into());
                         let pid = slugify(&resource);
-                        active_as2_partner = Some(pid.clone());
+                        if !is_empty {
+                            active_as2_partner = Some(pid.clone());
+                        }
                         if !partners.iter().any(|p| p.id == pid) {
                             partners.push(PartnerConfig {
                                 id: pid,

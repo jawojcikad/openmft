@@ -7,7 +7,10 @@ use axum::routing::{get, post};
 use axum::Router;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
-use openmft_core::{AuditLedger, ChainVerificationReport, IpRateLimiter, OpenMftConfig};
+use openmft_core::{
+    AuditLedger, ChainVerificationReport, IpConnectionTracker, IpRateLimiter, OpenMftConfig,
+    WorkflowConfig, WorkflowStep,
+};
 use openmft_crypto::tls_ops;
 use openmft_crypto::x509_ops::{self, CertificateInfo};
 use openmft_migrate::LegacyVendor;
@@ -22,8 +25,14 @@ use tower::Service;
 use tracing::{info, warn};
 
 const MAX_CONCURRENT_UI_TLS: usize = 256;
+const MAX_CONCURRENT_UI_PER_IP: usize = 16;
 const UI_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UI_HTTP1_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const UI_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const UI_MAX_CONN_LIFETIME: Duration = Duration::from_secs(300);
+const UI_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const UI_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+const UI_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 32;
 
 #[derive(Embed)]
 #[folder = "assets/"]
@@ -35,6 +44,7 @@ pub struct UiState {
     pub ledger: AuditLedger,
     pub last_chain_report: Arc<RwLock<ChainVerificationReport>>,
     pub auth_limiter: IpRateLimiter,
+    pub request_limiter: IpRateLimiter,
 }
 
 impl UiState {
@@ -51,11 +61,14 @@ impl UiState {
             config.ui.auth_rate_limit_per_min,
             config.ui.auth_rate_limit_burst,
         );
+        // General per-IP HTTP request rate limiter covering static/non-API routes & 404s
+        let request_limiter = IpRateLimiter::new(600, 120);
         Self {
             config,
             ledger,
             last_chain_report: Arc::new(RwLock::new(initial_report)),
             auth_limiter,
+            request_limiter,
         }
     }
 }
@@ -66,7 +79,23 @@ pub struct UiServerHandle {
     pub task: tokio::task::JoinHandle<()>,
 }
 
-async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
+async fn security_headers_middleware(
+    State(state): State<UiState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    // General per-IP request rate limit across ALL routes/methods (including `/` and 404s)
+    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        let rl = state.request_limiter.check(addr.ip());
+        if !rl.allowed {
+            let mut hdrs = HeaderMap::new();
+            if let Ok(v) = HeaderValue::from_str(&rl.retry_after_secs.to_string()) {
+                hdrs.insert("retry-after", v);
+            }
+            return (StatusCode::TOO_MANY_REQUESTS, hdrs, "Rate limit exceeded").into_response();
+        }
+    }
+
     // Defense-in-depth CSRF protection: reject cross-site state-changing browser requests
     if req.method() != axum::http::Method::GET
         && req.method() != axum::http::Method::HEAD
@@ -79,7 +108,20 @@ async fn security_headers_middleware(req: axum::extract::Request, next: Next) ->
         return (StatusCode::FORBIDDEN, "Cross-site POST request blocked").into_response();
     }
 
-    let mut resp = next.run(req).await;
+    // Enforce Bearer auth & per-IP lockout BEFORE Axum parses any `/api/*` JSON request bodies!
+    if req.uri().path().starts_with("/api/")
+        && let Err(resp) = check_auth(&state, req.extensions(), req.headers())
+    {
+        return resp;
+    }
+
+    // Bound total body read + handler execution time to defeat slow-body slot-holding DoS
+    let mut resp = match tokio::time::timeout(UI_REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(r) => r,
+        Err(_) => {
+            return (StatusCode::REQUEST_TIMEOUT, "Request timed out").into_response();
+        }
+    };
     let headers = resp.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -96,6 +138,12 @@ async fn security_headers_middleware(req: axum::extract::Request, next: Next) ->
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
         ),
     );
+    if state.config.ui.tls.is_some() {
+        headers.insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
     resp
 }
 
@@ -110,7 +158,11 @@ pub fn ui_router(state: UiState) -> Router {
         .route("/api/workflows", get(api_workflows))
         .route("/api/migrate", post(api_migrate))
         .route("/api/edi/inspect", post(api_edi_inspect))
-        .layer(middleware::from_fn(security_headers_middleware))
+        .fallback(|| async { (StatusCode::NOT_FOUND, "Not Found") })
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_middleware,
+        ))
         .with_state(state)
 }
 
@@ -141,26 +193,53 @@ pub async fn start_ui_server(
     );
 
     let app = ui_router(UiState::new(config, ledger));
-    let task = if let Some(acceptor) = tls_acceptor {
-        tokio::spawn(async move {
-            let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UI_TLS));
-            loop {
-                let (tcp_stream, peer_addr) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        warn!("UI TCP accept error: {e}");
-                        continue;
-                    }
-                };
-                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
-                    warn!(%peer_addr, "UI TLS connection rejected: concurrency cap reached");
-                    drop(tcp_stream);
+    let task = tokio::spawn(async move {
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UI_TLS));
+        let per_ip_conns = IpConnectionTracker::new(MAX_CONCURRENT_UI_PER_IP);
+        loop {
+            let (tcp_stream, peer_addr) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    warn!("UI TCP accept error: {e}");
                     continue;
-                };
-                let acceptor = acceptor.clone();
-                let app = app.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
+                }
+            };
+            let Some(ip_guard) = per_ip_conns.try_acquire(peer_addr.ip()) else {
+                warn!(%peer_addr, "UI connection rejected: per-IP concurrency cap reached");
+                drop(tcp_stream);
+                continue;
+            };
+            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                warn!(%peer_addr, "UI connection rejected: global concurrency cap reached");
+                drop(ip_guard);
+                drop(tcp_stream);
+                continue;
+            };
+            let acceptor = tls_acceptor.clone();
+            let app = app.clone();
+            tokio::spawn(async move {
+                let _ip_guard = ip_guard;
+                let _permit = permit;
+                let service = hyper::service::service_fn(
+                    move |mut req: hyper::Request<hyper::body::Incoming>| {
+                        req.extensions_mut().insert(ConnectInfo(peer_addr));
+                        let mut svc = app.clone();
+                        async move { svc.call(req).await }
+                    },
+                );
+                let mut builder = HyperBuilder::new(TokioExecutor::new());
+                builder
+                    .http1()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(UI_HTTP1_HEADER_TIMEOUT);
+                builder
+                    .http2()
+                    .timer(TokioTimer::new())
+                    .max_concurrent_streams(UI_HTTP2_MAX_CONCURRENT_STREAMS)
+                    .keep_alive_interval(UI_HTTP2_KEEPALIVE_INTERVAL)
+                    .keep_alive_timeout(UI_HTTP2_KEEPALIVE_TIMEOUT);
+
+                if let Some(acceptor) = acceptor {
                     let tls_stream = match tokio::time::timeout(
                         UI_TLS_HANDSHAKE_TIMEOUT,
                         acceptor.accept(tcp_stream),
@@ -177,37 +256,31 @@ pub async fn start_ui_server(
                             return;
                         }
                     };
-                    let io = TokioIo::new(tls_stream);
-                    let service = hyper::service::service_fn(
-                        move |mut req: hyper::Request<hyper::body::Incoming>| {
-                            req.extensions_mut().insert(ConnectInfo(peer_addr));
-                            let mut svc = app.clone();
-                            async move { svc.call(req).await }
-                        },
-                    );
-                    let mut builder = HyperBuilder::new(TokioExecutor::new());
-                    builder
-                        .http1()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(UI_HTTP1_HEADER_TIMEOUT);
-                    if let Err(e) = builder.serve_connection(io, service).await {
-                        warn!(%peer_addr, "UI TLS HTTP error: {e}");
+                    match tokio::time::timeout(
+                        UI_MAX_CONN_LIFETIME,
+                        builder.serve_connection(TokioIo::new(tls_stream), service),
+                    )
+                    .await
+                    {
+                        Ok(Err(e)) => warn!(%peer_addr, "UI TLS HTTP error: {e}"),
+                        Err(_) => warn!(%peer_addr, "UI TLS connection lifetime limit reached"),
+                        Ok(Ok(())) => {}
                     }
-                });
-            }
-        })
-    } else {
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            {
-                warn!("UI server exited: {e}");
-            }
-        })
-    };
+                } else {
+                    match tokio::time::timeout(
+                        UI_MAX_CONN_LIFETIME,
+                        builder.serve_connection(TokioIo::new(tcp_stream), service),
+                    )
+                    .await
+                    {
+                        Ok(Err(e)) => warn!(%peer_addr, "UI HTTP error: {e}"),
+                        Err(_) => warn!(%peer_addr, "UI HTTP connection lifetime limit reached"),
+                        Ok(Ok(())) => {}
+                    }
+                }
+            });
+        }
+    });
 
     Ok(UiServerHandle {
         local_addr,
@@ -235,6 +308,23 @@ fn check_auth(
     let Some(expected) = &state.config.ui.api_token else {
         return Ok(());
     };
+    // Enforce per-IP lockout BEFORE checking the token so a rate-limited attacker cannot
+    // brute-force valid tokens by distinguishing 200 vs 429!
+    if let Some(ConnectInfo(addr)) = extensions.get::<ConnectInfo<SocketAddr>>()
+        && let Some(retry_after) = state.auth_limiter.is_blocked(addr.ip())
+    {
+        let mut hdrs = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+            hdrs.insert("retry-after", v);
+        }
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            hdrs,
+            "Too many failed authentication attempts",
+        )
+            .into_response());
+    }
+
     let provided = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -285,8 +375,10 @@ async fn api_overview(
     if let Err(resp) = check_auth(&state, &extensions, &headers) {
         return resp;
     }
-    let stats = match state.ledger.stats() {
-        Ok(s) => s,
+    let ledger = state.ledger.clone();
+    let stats = match tokio::task::spawn_blocking(move || ledger.stats()).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     let chain = state
@@ -341,10 +433,16 @@ async fn api_audit_list(
         return resp;
     }
     let limit = q.limit.unwrap_or(100).min(500);
-    let proto = q.protocol.as_deref().filter(|s| !s.is_empty());
-    let partner = q.partner.as_deref().filter(|s| !s.is_empty());
-    match state.ledger.list_recent(limit, proto, partner) {
-        Ok(events) => Json(events).into_response(),
+    let proto = q.protocol.filter(|s| !s.is_empty());
+    let partner = q.partner.filter(|s| !s.is_empty());
+    let ledger = state.ledger.clone();
+    match tokio::task::spawn_blocking(move || {
+        ledger.list_recent(limit, proto.as_deref(), partner.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(events)) => Json(events).into_response(),
+        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -423,29 +521,54 @@ async fn api_partners(
     if let Err(resp) = check_auth(&state, &extensions, &headers) {
         return resp;
     }
-    let list: Vec<PartnerView> = state
-        .config
-        .partners
-        .iter()
-        .map(|p| {
-            let cert_info = p
-                .as2_cert_path
-                .as_ref()
-                .and_then(|path| x509_ops::inspect_certificate(path).ok());
-            PartnerView {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                enabled: p.enabled,
-                as2_id: p.as2_id.clone(),
-                as2_url: p.as2_url.clone(),
-                sftp_username: p.sftp_username.clone(),
-                as2_sign: p.as2_sign,
-                as2_encrypt: p.as2_encrypt,
-                certificate: cert_info,
-            }
-        })
-        .collect();
+    let partners_cfg = state.config.partners.clone();
+    let list = match tokio::task::spawn_blocking(move || {
+        partners_cfg
+            .iter()
+            .map(|p| {
+                let cert_info = p
+                    .as2_cert_path
+                    .as_ref()
+                    .and_then(|path| x509_ops::inspect_certificate(path).ok());
+                PartnerView {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    enabled: p.enabled,
+                    as2_id: p.as2_id.clone(),
+                    as2_url: p.as2_url.clone(),
+                    sftp_username: p.sftp_username.clone(),
+                    as2_sign: p.as2_sign,
+                    as2_encrypt: p.as2_encrypt,
+                    certificate: cert_info,
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    {
+        Ok(l) => l,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
     Json(list).into_response()
+}
+
+fn redact_workflow(wf: &WorkflowConfig) -> WorkflowConfig {
+    let mut copy = wf.clone();
+    for step in &mut copy.steps {
+        match step {
+            WorkflowStep::SftpPush { password, .. } if password.is_some() => {
+                *password = Some("[REDACTED]".into());
+            }
+            WorkflowStep::PgpDecrypt { passphrase, .. }
+            | WorkflowStep::PgpSign { passphrase, .. }
+                if passphrase.is_some() =>
+            {
+                *passphrase = Some("[REDACTED]".into());
+            }
+            _ => {}
+        }
+    }
+    copy
 }
 
 async fn api_workflows(
@@ -456,9 +579,16 @@ async fn api_workflows(
     if let Err(resp) = check_auth(&state, &extensions, &headers) {
         return resp;
     }
-    let runs = state.ledger.list_workflow_runs(50).unwrap_or_default();
+    let ledger = state.ledger.clone();
+    let runs = tokio::task::spawn_blocking(move || ledger.list_workflow_runs(50))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+    let sanitized_workflows: Vec<WorkflowConfig> =
+        state.config.workflows.iter().map(redact_workflow).collect();
     Json(serde_json::json!({
-        "workflows": state.config.workflows,
+        "workflows": sanitized_workflows,
         "runs": runs,
     }))
     .into_response()

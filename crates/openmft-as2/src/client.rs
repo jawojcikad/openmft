@@ -93,16 +93,26 @@ pub async fn send_as2_message(
     .await
     .context("AS2 outbound crypto worker join failed")??;
 
+const MAX_MDN_RESPONSE_BYTES: usize = 1024 * 1024; // 1 MiB cap on partner MDN response
+
     let mut client_builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(60));
     if let Some(ca_path) = &partner.as2_ca_cert_path {
         let ca_pem = tokio::fs::read(ca_path)
             .await
             .with_context(|| format!("failed to read partner CA cert {:?}", ca_path))?;
-        let ca_cert = reqwest::Certificate::from_pem(&ca_pem)
+        let ca_certs = reqwest::Certificate::from_pem_bundle(&ca_pem)
             .with_context(|| format!("invalid partner CA cert PEM {:?}", ca_path))?;
-        client_builder = client_builder.add_root_certificate(ca_cert);
+        if ca_certs.is_empty() {
+            return Err(anyhow!("partner CA cert bundle {:?} contains no certificates", ca_path));
+        }
+        // Strictly pin ONLY the configured partner CA bundle (disable built-in WebPKI roots!)
+        client_builder = client_builder.tls_built_in_root_certs(false);
+        for ca_cert in ca_certs {
+            client_builder = client_builder.add_root_certificate(ca_cert);
+        }
     }
     let client = client_builder.build().context("build AS2 HTTP client")?;
     let mut http_req = client
@@ -125,7 +135,7 @@ pub async fn send_as2_message(
         );
     }
 
-    let resp = http_req
+    let mut resp = http_req
         .body(wire_body)
         .send()
         .await
@@ -138,55 +148,79 @@ pub async fn send_as2_message(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let resp_body = resp.bytes().await?.to_vec();
-
-    if status_code >= 400 {
-        let err_text = String::from_utf8_lossy(&resp_body);
+    let record_failure = |mdn_status: String, detail: serde_json::Value| {
         if let Some(l) = ledger {
             let _ = l.record(NewAuditEvent {
                 protocol: "as2".into(),
                 action: "send".into(),
                 direction: "outbound".into(),
                 partner_id: Some(partner.id.clone()),
-                filename: Some(req.filename),
+                filename: Some(req.filename.clone()),
                 bytes: Some(req.payload.len() as u64),
-                sha256: Some(payload_sha256),
-                mic: Some(expected_mic),
-                mdn_status: Some(format!("http_{status_code}")),
+                sha256: Some(payload_sha256.clone()),
+                mic: Some(expected_mic.clone()),
+                mdn_status: Some(mdn_status),
                 status: "failed".into(),
-                detail: serde_json::json!({"message_id": message_id, "error": err_text}),
+                detail,
             });
         }
+    };
+
+    let mut resp_body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if resp_body.len() + chunk.len() > MAX_MDN_RESPONSE_BYTES {
+            record_failure(
+                "failed/mdn-oversized".into(),
+                serde_json::json!({"message_id": message_id, "reason": "partner MDN exceeded max size"}),
+            );
+            return Err(anyhow!(
+                "AS2 partner MDN response exceeded maximum size ({MAX_MDN_RESPONSE_BYTES} bytes)"
+            ));
+        }
+        resp_body.extend_from_slice(&chunk);
+    }
+
+    if status_code >= 400 {
+        let err_text = String::from_utf8_lossy(&resp_body);
+        record_failure(
+            format!("http_{status_code}"),
+            serde_json::json!({"message_id": message_id, "error": err_text}),
+        );
         return Err(anyhow!("AS2 partner returned HTTP {status_code}: {err_text}"));
     }
 
     let pcert_path = partner.as2_cert_path.clone();
-    let parsed_mdn = tokio::task::spawn_blocking(move || {
+    let parsed_mdn = match tokio::task::spawn_blocking(move || {
         let partner_cert = pcert_path
             .as_ref()
             .and_then(|p| x509_ops::load_certificate(p).ok());
         mime::parse_mdn(&resp_ct, &resp_body, partner_cert.as_ref())
     })
     .await
-    .context("AS2 MDN verification worker join failed")??;
+    {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => {
+            record_failure(
+                "failed/mdn-verification-error".into(),
+                serde_json::json!({"message_id": message_id, "error": e.to_string()}),
+            );
+            return Err(e);
+        }
+        Err(join_err) => {
+            record_failure(
+                "failed/mdn-worker-error".into(),
+                serde_json::json!({"message_id": message_id, "error": join_err.to_string()}),
+            );
+            return Err(anyhow!("AS2 MDN verification worker join failed: {join_err}"));
+        }
+    };
     let mic_matched = parsed_mdn.received_mic.as_deref() == Some(expected_mic.as_str());
 
     if !parsed_mdn.is_processed {
-        if let Some(l) = ledger {
-            let _ = l.record(NewAuditEvent {
-                protocol: "as2".into(),
-                action: "send".into(),
-                direction: "outbound".into(),
-                partner_id: Some(partner.id.clone()),
-                filename: Some(req.filename),
-                bytes: Some(req.payload.len() as u64),
-                sha256: Some(payload_sha256),
-                mic: Some(expected_mic),
-                mdn_status: Some(parsed_mdn.disposition.clone()),
-                status: "failed".into(),
-                detail: serde_json::json!({"message_id": message_id, "reason": "partner returned negative MDN"}),
-            });
-        }
+        record_failure(
+            parsed_mdn.disposition.clone(),
+            serde_json::json!({"message_id": message_id, "reason": "partner returned negative MDN"}),
+        );
         return Err(anyhow!(
             "AS2 partner returned non-processed MDN disposition: {}",
             parsed_mdn.disposition
@@ -194,16 +228,42 @@ pub async fn send_as2_message(
     }
 
     if partner.as2_request_signed_mdn && !parsed_mdn.signature_verified {
+        record_failure(
+            "failed/unsigned-mdn-downgrade".into(),
+            serde_json::json!({"message_id": message_id, "reason": "requested signed MDN, but partner returned unsigned MDN"}),
+        );
         return Err(anyhow!("requested signed MDN, but partner returned unsigned MDN"));
     }
-    if let Some(orig_id) = &parsed_mdn.original_message_id
-        && orig_id != &message_id
-    {
-        return Err(anyhow!(
-            "AS2 MDN Original-Message-ID mismatch: sent={message_id}, returned={orig_id}"
-        ));
+    match &parsed_mdn.original_message_id {
+        Some(orig_id) if orig_id == &message_id => {}
+        Some(orig_id) => {
+            record_failure(
+                "failed/original-message-id-mismatch".into(),
+                serde_json::json!({"message_id": message_id, "returned_original_message_id": orig_id}),
+            );
+            return Err(anyhow!(
+                "AS2 MDN Original-Message-ID mismatch: sent={message_id}, returned={orig_id}"
+            ));
+        }
+        None => {
+            record_failure(
+                "failed/missing-original-message-id".into(),
+                serde_json::json!({"message_id": message_id, "reason": "AS2 MDN missing mandatory Original-Message-ID header"}),
+            );
+            return Err(anyhow!(
+                "AS2 MDN missing mandatory Original-Message-ID header (RFC 4130 §7.4.3)"
+            ));
+        }
     }
     if !mic_matched {
+        record_failure(
+            "failed/mic-mismatch".into(),
+            serde_json::json!({
+                "message_id": message_id,
+                "expected_mic": expected_mic,
+                "returned_mic": parsed_mdn.received_mic,
+            }),
+        );
         return Err(anyhow!(
             "AS2 MIC mismatch! sent={}, returned={:?}",
             expected_mic,

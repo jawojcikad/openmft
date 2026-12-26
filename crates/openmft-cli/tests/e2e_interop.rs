@@ -116,7 +116,7 @@ async fn e2e_sftp_chroot_auth_and_pgp_workflow() {
         .unwrap();
     let daemons = start_workflow_daemons(cfg.clone(), ledger.clone(), events.clone());
 
-    // 1. Wrong password must be rejected
+    // 1. Wrong password must be rejected (with allow_insecure_host_key for password-fail test)
     let bad_target = SftpPushTarget {
         host: "127.0.0.1".into(),
         port: sftp_srv.local_addr.port(),
@@ -124,10 +124,28 @@ async fn e2e_sftp_chroot_auth_and_pgp_workflow() {
         password: Some("wrong-password".into()),
         private_key_path: None,
         host_key_fingerprint: None,
+        allow_insecure_host_key: true,
     };
     assert!(sftp_upload_bytes(&bad_target, "/inv.edi", SAMPLE_EDIFACT).await.is_err());
 
-    // 1b. Wrong pinned SSH host key fingerprint must reject connection (MITM protection)
+    // 1b. Default fail-closed host key verification must reject unpinned host key
+    let unpinned_target = SftpPushTarget {
+        host: "127.0.0.1".into(),
+        port: sftp_srv.local_addr.port(),
+        username: "acme_user".into(),
+        password: Some("UltraSafePass!2026".into()),
+        private_key_path: None,
+        host_key_fingerprint: None,
+        allow_insecure_host_key: false,
+    };
+    assert!(
+        sftp_upload_bytes(&unpinned_target, "/unpinned.edi", SAMPLE_EDIFACT)
+            .await
+            .is_err(),
+        "SFTP client must fail closed when host_key_fingerprint is omitted"
+    );
+
+    // 1c. Wrong pinned SSH host key fingerprint must reject connection (MITM protection)
     let mitm_target = SftpPushTarget {
         host: "127.0.0.1".into(),
         port: sftp_srv.local_addr.port(),
@@ -135,6 +153,7 @@ async fn e2e_sftp_chroot_auth_and_pgp_workflow() {
         password: Some("UltraSafePass!2026".into()),
         private_key_path: None,
         host_key_fingerprint: Some("SHA256:DEFINITELY_WRONG_HOST_FINGERPRINT".into()),
+        allow_insecure_host_key: false,
     };
     assert!(
         sftp_upload_bytes(&mitm_target, "/mitm.edi", SAMPLE_EDIFACT)
@@ -151,6 +170,7 @@ async fn e2e_sftp_chroot_auth_and_pgp_workflow() {
         password: Some("UltraSafePass!2026".into()),
         private_key_path: None,
         host_key_fingerprint: None,
+        allow_insecure_host_key: true,
     };
     sftp_upload_bytes(&good_target, "/../../../invoice_42.edi", SAMPLE_EDIFACT)
         .await
@@ -371,7 +391,6 @@ async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
     assert_eq!(inbox_count, 2, "duplicate filename must not overwrite earlier file");
 
     // Replaying an identical authenticated Message-ID must be rejected with 409 Conflict
-    // (Use a validly signed & encrypted message reusing the exact Message-ID, or verify hub_ledger rejects it)
     let replay_claimed = hub_ledger
         .claim_as2_message_id("sender_corp", &outcome.message_id)
         .unwrap();
@@ -379,8 +398,60 @@ async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
         !replay_claimed,
         "authenticated AS2 Message-ID must already be claimed in replay table"
     );
-    // And an unauthenticated replay attempt must still be rejected with 400 (never 200)
+    // Replaying a validly signed+encrypted AS2 envelope re-encoded as whitespace-padded Base64
+    // with a brand-new mutated Message-ID must STILL be rejected with 409 Conflict!
+    let p_cert = x509_ops::load_certificate(&sender_cfg.as2.cert_path).unwrap();
+    let p_key = x509_ops::load_rsa_private_key(&sender_cfg.as2.key_path).unwrap();
+    let h_cert = x509_ops::load_certificate(hub_as_partner.as2_cert_path.as_ref().unwrap()).unwrap();
+    let entity = openmft_as2::mime::build_payload_mime_entity(
+        "application/edi-x12",
+        "replay_test.x12",
+        SAMPLE_X12_850,
+    );
+    let (sig_ct, sig_body) =
+        openmft_as2::mime::build_multipart_signed(&entity, &p_cert, &p_key).unwrap();
+    let mut inner_mime = format!("Content-Type: {sig_ct}\r\n\r\n").into_bytes();
+    inner_mime.extend_from_slice(&sig_body);
+    let enc_der = cms_ops::cms_encrypt(&inner_mime, &h_cert).unwrap();
+
     let replay_http = reqwest::Client::new();
+    let first_r = replay_http
+        .post(format!("http://{}/as2", as2_srv.local_addr))
+        .header("AS2-Version", "1.2")
+        .header("AS2-From", "SENDER_PARTNER")
+        .header("AS2-To", "OPENMFT_HUB")
+        .header("Message-ID", "<replay-orig-1@partner>")
+        .header("Content-Type", "application/pkcs7-mime; smime-type=enveloped-data")
+        .body(enc_der.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_r.status().as_u16(), 200);
+
+    // Re-encode the exact same encrypted DER as whitespace-mangled Base64 with a fresh Message-ID
+    use base64::Engine;
+    let b64_reencoded = format!(
+        "  \r\n{}\r\n\t  ",
+        base64::engine::general_purpose::STANDARD.encode(&enc_der)
+    );
+    let reencoded_replay = replay_http
+        .post(format!("http://{}/as2", as2_srv.local_addr))
+        .header("AS2-Version", "1.2")
+        .header("AS2-From", "SENDER_PARTNER")
+        .header("AS2-To", "OPENMFT_HUB")
+        .header("Message-ID", "<replay-mutated-2@partner>")
+        .header("Content-Type", "application/pkcs7-mime; smime-type=enveloped-data")
+        .body(b64_reencoded)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        reencoded_replay.status().as_u16(),
+        409,
+        "Base64 re-encoded AS2 envelope replay with mutated Message-ID must be rejected with 409"
+    );
+
+    // And an unauthenticated replay attempt must still be rejected with 400 (never 200)
     let replay_resp = replay_http
         .post(format!("http://{}/as2", as2_srv.local_addr))
         .header("AS2-Version", "1.2")
@@ -499,6 +570,144 @@ fn audit_regressions_mime_mdn_rename_and_moveit_ordering() {
         retry: RetryPolicy::default(),
     });
     assert!(bad_cfg.validate().is_err());
+
+    // 9. write_secret_file sets 0o600 permissions on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_sec = TempDir::new().unwrap();
+        let sec_path = tmp_sec.path().join("private.key.pem");
+        config::write_secret_file(&sec_path, b"secret-key-material").unwrap();
+        let mode = std::fs::metadata(&sec_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secret file must be created with 0o600 permissions");
+    }
+
+    // 10. Config validation rejects invalid cron / unknown calendar / missing TLS cert
+    let mut bad_sched = OpenMftConfig::default();
+    bad_sched.workflows.push(WorkflowConfig {
+        id: "sched_bad".into(),
+        name: "Bad Sched".into(),
+        enabled: true,
+        shadow_mode: false,
+        trigger: WorkflowTrigger::Schedule {
+            cron: "not a cron".into(),
+            calendar: Some("missing_cal".into()),
+            source_dir: "./in".into(),
+            pattern: "*".into(),
+        },
+        steps: Vec::new(),
+        retry: RetryPolicy::default(),
+    });
+    assert!(bad_sched.validate().is_err());
+
+    // 11. Folded RFC 5322 multiline headers unfold properly in MIME parser
+    let folded = b"Content-Type: application/edi-x12;\r\n\tcharset=\"utf-8\"\r\nContent-Disposition: attachment;\r\n  filename=\"folded_inv.edi\"\r\n\r\npayload";
+    let (f_body, f_name) = openmft_as2::mime::extract_payload_from_mime_entity(folded).unwrap();
+    assert_eq!(f_body, b"payload");
+    assert_eq!(f_name.as_deref(), Some("folded_inv.edi"));
+
+    // 12. Config validation rejects path traversal in partner.id / workflow.id
+    let mut trav_cfg = OpenMftConfig::default();
+    trav_cfg.partners.push(PartnerConfig {
+        id: "../escape".into(),
+        name: "Evil".into(),
+        enabled: true,
+        as2_id: None,
+        as2_url: None,
+        as2_cert_path: None,
+        as2_ca_cert_path: None,
+        as2_sign: false,
+        as2_encrypt: false,
+        as2_request_signed_mdn: false,
+        sftp_username: None,
+        sftp_password_hash: None,
+        sftp_authorized_keys: Vec::new(),
+        sftp_home_subdir: None,
+        pgp_public_key_path: None,
+        pgp_secret_key_path: None,
+    });
+    assert!(trav_cfg.validate().is_err());
+
+    // 13. EDI rejects missing trailer control ref & unmatched GS/GE
+    let missing_unt_ref = "UNB+UNOA:3+A+B+261226:1200+1'UNH+1+INVOIC:D:96A:UN'UNT+2'UNZ+1+1'";
+    assert!(!openmft_edi::inspect_edi(missing_unt_ref.as_bytes()).valid);
+    let missing_ge = concat!(
+        "ISA*00*          *00*          *ZZ*SENDER_PARTNER *ZZ*OPENMFT_HUB    *261226*1200*U*00401*000000077*0*P*:~",
+        "GS*PO*SENDER_PARTNER*OPENMFT_HUB*20261226*1200*1*X*004010~",
+        "ST*850*0001~SE*2*0001~IEA*1*000000077~"
+    );
+    assert!(!openmft_edi::inspect_edi(missing_ge.as_bytes()).valid);
+
+    // 14. extract_header_value must NEVER panic on invalid/multi-byte UTF-8 crossing header length
+    let evil_hdrs = b"\xff\xff\xff\xff\xff: bad\r\nContent-Type: application/edi\r\n";
+    assert_eq!(
+        openmft_as2::mime::extract_header_value(evil_hdrs, "content-type").as_deref(),
+        Some("application/edi")
+    );
+
+    // 15. Non-UTF-8 base64 MIME body must return Err (not silent empty payload)
+    let bad_b64 = b"Content-Transfer-Encoding: base64\r\n\r\n\xff\xfe\xfd";
+    assert!(openmft_as2::mime::extract_payload_from_mime_entity(bad_b64).is_err());
+
+    // 16. OpenMftConfig::validate rejects invalid as2.endpoint_path & whitespace in IDs
+    let mut bad_ep = OpenMftConfig::default();
+    bad_ep.as2.endpoint_path = "no-leading-slash".into();
+    assert!(bad_ep.validate().is_err());
+
+    // 17. ANSI X12 validator rejects duplicate ISA & ST/SE outside GS/GE
+    let dup_isa = concat!(
+        "ISA*00*          *00*          *ZZ*SENDER_PARTNER *ZZ*OPENMFT_HUB    *261226*1200*U*00401*000000077*0*P*:~",
+        "ISA*00*          *00*          *ZZ*EVIL_PARTNER   *ZZ*OPENMFT_HUB    *261226*1200*U*00401*000000078*0*P*:~",
+        "GS*PO*EVIL*HUB*20261226*1200*1*X*004010~ST*850*0001~SE*2*0001~GE*1*1~IEA*1*000000078~"
+    );
+    assert!(!openmft_edi::inspect_edi(dup_isa.as_bytes()).valid);
+    let st_without_gs = concat!(
+        "ISA*00*          *00*          *ZZ*SENDER_PARTNER *ZZ*OPENMFT_HUB    *261226*1200*U*00401*000000077*0*P*:~",
+        "ST*850*0001~SE*2*0001~IEA*0*000000077~"
+    );
+    assert!(!openmft_edi::inspect_edi(st_without_gs.as_bytes()).valid);
+
+    // 18. EDI rejects missing header ICN & pre-UNB UNH segments
+    let missing_isa_icn = concat!(
+        "ISA*00*          *00*          *ZZ*SENDER_PARTNER *ZZ*OPENMFT_HUB    *261226*1200*U*00401*         *0*P*:~",
+        "GS*PO*A*B*20261226*1200*1*X*004010~ST*850*0001~SE*2*0001~GE*1*1~IEA*1*999~"
+    );
+    assert!(!openmft_edi::inspect_edi(missing_isa_icn.as_bytes()).valid);
+    let pre_unb = "UNA:+.? 'UNH+1+INVOIC'UNT+2+1'UNB+UNOA:3+A+B+261226:1200+1'UNZ+1+1'";
+    assert!(!openmft_edi::inspect_edi(pre_unb.as_bytes()).valid);
+
+    // 19. LF-separated MIME entity with embedded CRLFCRLF in payload must NOT truncate payload
+    let lf_entity = b"Content-Type: application/octet-stream\n\nline1\r\n\r\nline2";
+    let (lf_body, _) = openmft_as2::mime::extract_payload_from_mime_entity(lf_entity).unwrap();
+    assert_eq!(lf_body, b"line1\r\n\r\nline2");
+
+    // 20. RFC 2046 §5.1.1 multipart boundary transport padding & false boundary rejection
+    let padded_mdn = concat!(
+        "--b1   \t\r\nContent-Type: text/plain\r\n\r\n--b1 not a boundary\r\n",
+        "--b1  \r\nContent-Type: message/disposition-notification\r\n\r\n",
+        "Original-Message-ID: <m1@test>\r\n",
+        "Disposition: automatic-action/MDN-sent-automatically; processed\r\n",
+        "--b1--   \r\n"
+    );
+    let padded_parsed = openmft_as2::mime::parse_mdn(
+        "multipart/report; report-type=disposition-notification; boundary=\"b1\"",
+        padded_mdn.as_bytes(),
+        None,
+    )
+    .unwrap();
+    assert!(padded_parsed.is_processed);
+    assert_eq!(padded_parsed.original_message_id.as_deref(), Some("<m1@test>"));
+
+    // Boundary > 70 chars (RFC 2046 DoS guard) must be rejected
+    let huge_b = "x".repeat(71);
+    assert!(
+        openmft_as2::mime::parse_mdn(
+            &format!("multipart/report; boundary=\"{huge_b}\""),
+            b"--x",
+            None
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -749,18 +958,27 @@ async fn e2e_native_https_tls13_as2_and_ui_plus_rate_limiting() {
     let limited = https.post(&as2_https_url).body("x").send().await.unwrap();
     assert_eq!(limited.status().as_u16(), 429);
     assert!(limited.headers().contains_key("retry-after"));
+    // Non-POST / 404 route must ALSO be rate-limited (defeats HTTP/1.1 keep-alive bypass)
+    let limited_404 = https
+        .get(format!("https://127.0.0.1:{}/", as2_srv.local_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited_404.status().as_u16(), 429);
 
-    // 3. Verify Web Ops UI over native HTTPS TLS 1.3 + auth brute-force rate limiting (429)
+    // 3. Verify Web Ops UI over native HTTPS TLS 1.3 + HSTS header + auth brute-force rate limiting (429)
     let ui_base = format!("https://127.0.0.1:{}", ui_srv.local_addr.port());
-    let ok_ov: serde_json::Value = https
+    let ov_resp = https
         .get(format!("{ui_base}/api/overview"))
         .header("Authorization", "Bearer tls-ui-secret")
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert!(
+        ov_resp.headers().contains_key("strict-transport-security"),
+        "HTTPS Web Ops UI must emit HSTS header"
+    );
+    let ok_ov: serde_json::Value = ov_resp.json().await.unwrap();
     assert_eq!(ok_ov["tls"]["as2"], true);
     assert_eq!(ok_ov["tls"]["ui"], true);
 
@@ -778,7 +996,8 @@ async fn e2e_native_https_tls13_as2_and_ui_plus_rate_limiting() {
         403
     );
 
-    // Exhaust failed auth burst (2) -> 3rd bad token gets 429 Too Many Requests
+    // Exhaust failed auth burst (2) -> 3rd bad token gets 429, AND even valid token from
+    // that locked-out IP must remain blocked with 429 (preventing brute-force oracle bypass!)
     assert_eq!(
         https
             .get(format!("{ui_base}/api/overview"))
@@ -811,6 +1030,18 @@ async fn e2e_native_https_tls13_as2_and_ui_plus_rate_limiting() {
             .status()
             .as_u16(),
         429
+    );
+    assert_eq!(
+        https
+            .get(format!("{ui_base}/api/overview"))
+            .header("Authorization", "Bearer tls-ui-secret")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        429,
+        "locked-out IP must receive 429 even when presenting valid token"
     );
 
     as2_srv.task.abort();
@@ -978,6 +1209,21 @@ fn real_interop_with_gnupg_and_openssl_cli() {
         pgp_ops::decrypt_bytes(&sec_key, None, &std::fs::read(&gpg_enc_file).unwrap()).unwrap();
     assert_eq!(dec_by_openmft, SAMPLE_EDIFACT);
 
+    // Sign with OpenMFT -> Verify with real GNU `gpg --verify`
+    let signed_by_openmft = pgp_ops::sign_bytes(&sec_key, None, SAMPLE_EDIFACT, true).unwrap();
+    let signed_file = root.join("openmft_signed.asc");
+    std::fs::write(&signed_file, &signed_by_openmft).unwrap();
+    let gpg_verify = Command::new("gpg")
+        .env("GNUPGHOME", &gpg_home)
+        .args(["--batch", "--verify", signed_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        gpg_verify.status.success(),
+        "gpg --verify failed on OpenMFT-signed message: {}",
+        String::from_utf8_lossy(&gpg_verify.stderr)
+    );
+
     // --- 2. Real OpenSSL CMS interoperability (RFC 5652 S/MIME) ---
     let x509 = x509_ops::generate_self_signed_rsa_cert("openssl.interop.local", 365).unwrap();
     let cert_path = root.join("id.crt.pem");
@@ -1098,8 +1344,26 @@ async fn e2e_migrate_shadow_diff_and_embedded_ui_api() {
     // Production destination must NOT have been touched during Shadow Mode!
     assert!(!root.join("prod_never_touched").exists());
 
-    // 2. Boot embedded Web Ops UI (with Bearer token auth) and verify security headers + API + tamper detection
+    // 2. Boot embedded Web Ops UI (with Bearer token auth + secret workflow step) and verify redaction + security headers + tamper detection
     let mut ui_cfg = migrated.config;
+    ui_cfg.workflows.push(WorkflowConfig {
+        id: "secret_push_wf".into(),
+        name: "Secret Push".into(),
+        enabled: true,
+        shadow_mode: true,
+        trigger: WorkflowTrigger::Manual,
+        steps: vec![WorkflowStep::SftpPush {
+            host: "sftp.example".into(),
+            port: 22,
+            username: "u".into(),
+            password: Some("DO_NOT_LEAK_PASS_999".into()),
+            private_key_path: None,
+            host_key_fingerprint: None,
+            allow_insecure_host_key: false,
+            remote_dir: "/in".into(),
+        }],
+        retry: RetryPolicy::default(),
+    });
     ui_cfg.ui.listen_addr = "127.0.0.1:0".into();
     ui_cfg.ui.api_token = Some("super-secret-ops-token".into());
     let ui_srv = start_ui_server(Arc::new(ui_cfg), ledger.clone())
@@ -1107,6 +1371,19 @@ async fn e2e_migrate_shadow_diff_and_embedded_ui_api() {
         .unwrap();
     let base = format!("http://{}", ui_srv.local_addr);
     let http = reqwest::Client::new();
+
+    // Verify GET /api/workflows redacts SFTP password and never leaks plaintext secret
+    let wf_text = http
+        .get(format!("{base}/api/workflows"))
+        .header("Authorization", "Bearer super-secret-ops-token")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!wf_text.contains("DO_NOT_LEAK_PASS_999"));
+    assert!(wf_text.contains("[REDACTED]"));
 
     let index_resp = http.get(&base).send().await.unwrap();
     assert_eq!(
@@ -1185,4 +1462,87 @@ async fn e2e_migrate_shadow_diff_and_embedded_ui_api() {
     assert_eq!(verify_after["first_broken_seq"], 1);
 
     ui_srv.task.abort();
+}
+
+#[tokio::test]
+async fn folder_watch_triggers_on_hard_link_copy_local_no_overwrite() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let src_dir = root.join("src");
+    let stage_dir = root.join("stage");
+    let final_dir = root.join("final");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    std::fs::create_dir_all(&final_dir).unwrap();
+
+    let mut cfg = OpenMftConfig {
+        data_dir: root.to_path_buf(),
+        database_path: root.join("fw_audit.db"),
+        ..Default::default()
+    };
+    cfg.workflows.push(WorkflowConfig {
+        id: "stage_to_final".into(),
+        name: "Watch stage_dir".into(),
+        enabled: true,
+        shadow_mode: false,
+        trigger: WorkflowTrigger::FolderWatch {
+            path: stage_dir.clone(),
+            pattern: "*.edi".into(),
+        },
+        steps: vec![WorkflowStep::CopyLocal {
+            destination_dir: final_dir.clone(),
+            overwrite: false,
+        }],
+        retry: RetryPolicy::default(),
+    });
+    let producer_wf = WorkflowConfig {
+        id: "src_to_stage".into(),
+        name: "Copy no-overwrite to stage".into(),
+        enabled: true,
+        shadow_mode: false,
+        trigger: WorkflowTrigger::Manual,
+        steps: vec![WorkflowStep::CopyLocal {
+            destination_dir: stage_dir.clone(),
+            overwrite: false,
+        }],
+        retry: RetryPolicy::default(),
+    };
+
+    let cfg = Arc::new(cfg);
+    let ledger = AuditLedger::open(&cfg.database_path).unwrap();
+    let events = EventBus::default();
+    let daemons = start_workflow_daemons(cfg.clone(), ledger.clone(), events);
+    // Allow notify watcher to register on stage_dir
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let src_file = src_dir.join("order_hardlink.edi");
+    std::fs::write(&src_file, SAMPLE_EDIFACT).unwrap();
+    openmft_workflow::execute_workflow_on_file(
+        &cfg,
+        &producer_wf,
+        &src_file,
+        None,
+        None,
+        &ledger,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let expected_final = final_dir.join("order_hardlink.edi");
+    for _ in 0..40 {
+        if expected_final.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        expected_final.exists(),
+        "FolderWatch must trigger on hard_link CopyLocal(overwrite=false) commits"
+    );
+    assert_eq!(std::fs::read(&expected_final).unwrap(), SAMPLE_EDIFACT);
+
+    for d in daemons {
+        d.abort();
+    }
 }

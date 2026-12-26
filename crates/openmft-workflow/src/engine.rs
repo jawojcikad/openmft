@@ -17,6 +17,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 const MAX_DECOMPRESS_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB zip-bomb protection
+const MAX_WORKFLOW_INPUT_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB OOM protection
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepExecutionLog {
@@ -57,9 +58,21 @@ pub async fn execute_workflow_on_file(
         .map(PathBuf::from)
         .unwrap_or_else(|| config.data_dir.join("shadow").join(&workflow.id));
 
-    let initial_bytes = tokio::fs::read(input_path)
+    // Single-open bounded read prevents TOCTOU OOM if the file grows between stat() and read()
+    let file = tokio::fs::File::open(input_path)
+        .await
+        .with_context(|| format!("failed to open workflow input {:?}", input_path))?;
+    let mut initial_bytes = Vec::new();
+    let mut limited = tokio::io::AsyncReadExt::take(file, MAX_WORKFLOW_INPUT_BYTES + 1);
+    tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut initial_bytes)
         .await
         .with_context(|| format!("failed to read workflow input {:?}", input_path))?;
+    if initial_bytes.len() as u64 > MAX_WORKFLOW_INPUT_BYTES {
+        return Err(anyhow!(
+            "workflow input {:?} exceeds maximum limit ({MAX_WORKFLOW_INPUT_BYTES} bytes)",
+            input_path
+        ));
+    }
     let input_sha256 = sha256_hex(&initial_bytes);
     let initial_name = input_path
         .file_name()
@@ -390,10 +403,11 @@ async fn run_steps_once(
                 tokio::fs::create_dir_all(&target_dir).await?;
                 let safe_name = sanitize_output_filename(&current_name);
                 let dest_path = target_dir.join(&safe_name);
-                if !overwrite && dest_path.exists() {
-                    return Err(anyhow!("destination file already exists: {:?}", dest_path));
+                if *overwrite {
+                    atomic_write_file(&target_dir, &dest_path, &current_bytes).await?;
+                } else {
+                    atomic_write_file_no_overwrite(&target_dir, &dest_path, &current_bytes).await?;
                 }
-                atomic_write_file(&target_dir, &dest_path, &current_bytes).await?;
                 last_output_path = Some(dest_path.clone());
                 logs.push(StepExecutionLog {
                     index: idx,
@@ -409,6 +423,7 @@ async fn run_steps_once(
                 password,
                 private_key_path,
                 host_key_fingerprint,
+                allow_insecure_host_key,
                 remote_dir,
             } => {
                 let safe_name = sanitize_output_filename(&current_name);
@@ -438,6 +453,7 @@ async fn run_steps_once(
                         password: password.clone(),
                         private_key_path: private_key_path.clone(),
                         host_key_fingerprint: host_key_fingerprint.clone(),
+                        allow_insecure_host_key: *allow_insecure_host_key,
                     };
                     sftp_upload_bytes(&target, &remote_path, &current_bytes).await?;
                     logs.push(StepExecutionLog {
@@ -508,6 +524,7 @@ async fn run_steps_once(
                     });
                 } else {
                     let client = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
                         .connect_timeout(Duration::from_secs(15))
                         .timeout(Duration::from_secs(60))
                         .build()?;
@@ -517,7 +534,7 @@ async fn run_steps_once(
                     };
                     if *include_metadata {
                         req = req
-                            .header("X-OpenMFT-Filename", &current_name)
+                            .header("X-OpenMFT-Filename", sanitize_output_filename(&current_name))
                             .header("X-OpenMFT-Workflow", &workflow.id)
                             .header("X-OpenMFT-SHA256", sha256_hex(&current_bytes));
                     }
@@ -555,6 +572,27 @@ async fn atomic_write_file(dir: &Path, dest: &Path, data: &[u8]) -> Result<()> {
         return Err(e.into());
     }
     Ok(())
+}
+
+/// Race-free non-overwriting atomic write using temp file + `hard_link` + unlink.
+async fn atomic_write_file_no_overwrite(dir: &Path, dest: &Path, data: &[u8]) -> Result<()> {
+    let tmp = dir.join(format!(".tmp.{}", Uuid::new_v4().simple()));
+    tokio::fs::write(&tmp, data).await?;
+    let res = tokio::fs::hard_link(&tmp, dest).await;
+    let _ = tokio::fs::remove_file(&tmp).await;
+    match res {
+        Ok(()) => {
+            // Emit IN_CLOSE_WRITE without modifying file contents so Linux FolderWatch sees hard_link commits
+            if let Ok(f) = tokio::fs::OpenOptions::new().append(true).open(dest).await {
+                drop(f);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(anyhow!("destination file already exists: {:?}", dest))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Strip directory components and unsafe characters so untrusted filenames/templates

@@ -12,4 +12,4 @@ pub use config::{
     UiConfig, WorkflowConfig, WorkflowStep, WorkflowTrigger,
 };
 pub use events::{EventBus, MftEvent};
-pub use ratelimit::{IpRateLimiter, RateLimitDecision};
+pub use ratelimit::{IpConnectionGuard, IpConnectionTracker, IpRateLimiter, RateLimitDecision};

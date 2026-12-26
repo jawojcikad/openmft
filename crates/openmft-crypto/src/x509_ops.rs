@@ -306,7 +306,8 @@ pub fn inspect_certificate(path: impl AsRef<Path>) -> Result<CertificateInfo> {
     let na = tbs.validity().not_after.to_system_time();
     let nb_dt: DateTime<Utc> = nb.into();
     let na_dt: DateTime<Utc> = na.into();
-    let days_until_expiry = (na_dt - Utc::now()).num_days();
+    let now = Utc::now();
+    let days_until_expiry = (na_dt - now).num_days();
 
     Ok(CertificateInfo {
         subject: tbs.subject().to_string(),
@@ -315,7 +316,7 @@ pub fn inspect_certificate(path: impl AsRef<Path>) -> Result<CertificateInfo> {
         not_before: nb_dt.to_rfc3339(),
         not_after: na_dt.to_rfc3339(),
         days_until_expiry,
-        expired: days_until_expiry < 0,
+        expired: na_dt <= now,
     })
 }
 

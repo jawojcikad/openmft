@@ -5,8 +5,14 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::warn;
+
+const SFTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const SFTP_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
+const SFTP_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SFTP_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB OOM cap
 
 #[derive(Debug, Clone)]
 pub struct SftpPushTarget {
@@ -15,12 +21,15 @@ pub struct SftpPushTarget {
     pub username: String,
     pub password: Option<String>,
     pub private_key_path: Option<PathBuf>,
-    /// Optional pinned SSH host key fingerprint (e.g. "SHA256:...") to prevent MITM.
+    /// Pinned SSH host key fingerprint (e.g. "SHA256:...") — required unless `allow_insecure_host_key` is true.
     pub host_key_fingerprint: Option<String>,
+    /// Explicit opt-in to skip host-key verification (fail-closed by default against MITM).
+    pub allow_insecure_host_key: bool,
 }
 
 struct OpenMftSshClient {
     expected_fingerprint: Option<String>,
+    allow_insecure_host_key: bool,
     host: String,
 }
 
@@ -47,34 +56,47 @@ impl client::Handler for OpenMftSshClient {
             );
             return Ok(false);
         }
+        if self.allow_insecure_host_key {
+            warn!(
+                host = %self.host,
+                fingerprint = %actual_fp,
+                "SFTP client connecting with allow_insecure_host_key=true (pin host_key_fingerprint in production)"
+            );
+            return Ok(true);
+        }
         warn!(
             host = %self.host,
             fingerprint = %actual_fp,
-            "SFTP client connecting without pinned host_key_fingerprint (configure host_key_fingerprint in production)"
+            "SFTP client rejected unpinned SSH host key (configure host_key_fingerprint or explicitly opt into allow_insecure_host_key)"
         );
-        Ok(true)
+        Ok(false)
     }
 }
 
 async fn connect_sftp(target: &SftpPushTarget) -> Result<SftpSession> {
-    let config = Arc::new(client::Config::default());
+    let config = Arc::new(client::Config {
+        inactivity_timeout: Some(SFTP_INACTIVITY_TIMEOUT),
+        ..Default::default()
+    });
     let handler = OpenMftSshClient {
         expected_fingerprint: target.host_key_fingerprint.clone(),
+        allow_insecure_host_key: target.allow_insecure_host_key,
         host: format!("{}:{}", target.host, target.port),
     };
     let mut session = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+        SFTP_CONNECT_TIMEOUT,
         client::connect(config, (target.host.as_str(), target.port), handler),
     )
     .await
-    .map_err(|_| anyhow!("SSH connect to {}:{} timed out after 30s", target.host, target.port))?
+    .map_err(|_| anyhow!("SSH connect to {}:{} timed out", target.host, target.port))?
     .with_context(|| format!("SSH connect to {}:{} failed", target.host, target.port))?;
 
     let authed = if let Some(key_path) = &target.private_key_path {
-        let pem = std::fs::read_to_string(key_path)
+        let pem = tokio::fs::read_to_string(key_path)
+            .await
             .with_context(|| format!("read SSH private key {:?}", key_path))?;
-        let key = PrivateKey::from_openssh(&pem)
-            .map_err(|e| anyhow!("parse SSH private key: {e}"))?;
+        let key =
+            PrivateKey::from_openssh(&pem).map_err(|e| anyhow!("parse SSH private key: {e}"))?;
         let hash_alg = session.best_supported_rsa_hash().await?.flatten();
         session
             .authenticate_publickey(
@@ -89,11 +111,16 @@ async fn connect_sftp(target: &SftpPushTarget) -> Result<SftpSession> {
             .await?
             .success()
     } else {
-        return Err(anyhow!("SFTP client requires either password or private_key_path"));
+        return Err(anyhow!(
+            "SFTP client requires either password or private_key_path"
+        ));
     };
 
     if !authed {
-        return Err(anyhow!("SFTP authentication failed for user '{}'", target.username));
+        return Err(anyhow!(
+            "SFTP authentication failed for user '{}'",
+            target.username
+        ));
     }
 
     let channel = session.channel_open_session().await?;
@@ -107,27 +134,41 @@ pub async fn sftp_upload_bytes(
     remote_path: &str,
     payload: &[u8],
 ) -> Result<()> {
-    let sftp = connect_sftp(target).await?;
-    let mut file = sftp
-        .open_with_flags(
-            remote_path,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
-        .await
-        .with_context(|| format!("SFTP open remote path '{remote_path}'"))?;
-    file.write_all(payload).await?;
-    file.flush().await?;
-    file.shutdown().await?;
-    Ok(())
+    tokio::time::timeout(SFTP_OPERATION_TIMEOUT, async {
+        let sftp = connect_sftp(target).await?;
+        let mut file = sftp
+            .open_with_flags(
+                remote_path,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await
+            .with_context(|| format!("SFTP open remote path '{remote_path}'"))?;
+        file.write_all(payload).await?;
+        file.flush().await?;
+        file.shutdown().await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| anyhow!("SFTP upload to {}:{} timed out", target.host, target.port))?
 }
 
 pub async fn sftp_download_bytes(target: &SftpPushTarget, remote_path: &str) -> Result<Vec<u8>> {
-    let sftp = connect_sftp(target).await?;
-    let mut file = sftp
-        .open_with_flags(remote_path, OpenFlags::READ)
-        .await
-        .with_context(|| format!("SFTP open remote path '{remote_path}' for read"))?;
-    let mut out = Vec::new();
-    file.read_to_end(&mut out).await?;
-    Ok(out)
+    tokio::time::timeout(SFTP_OPERATION_TIMEOUT, async {
+        let sftp = connect_sftp(target).await?;
+        let file = sftp
+            .open_with_flags(remote_path, OpenFlags::READ)
+            .await
+            .with_context(|| format!("SFTP open remote path '{remote_path}' for read"))?;
+        let mut limited = file.take(MAX_SFTP_DOWNLOAD_BYTES + 1);
+        let mut out = Vec::new();
+        limited.read_to_end(&mut out).await?;
+        if out.len() as u64 > MAX_SFTP_DOWNLOAD_BYTES {
+            return Err(anyhow!(
+                "SFTP download exceeded maximum size ({MAX_SFTP_DOWNLOAD_BYTES} bytes)"
+            ));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|_| anyhow!("SFTP download from {}:{} timed out", target.host, target.port))?
 }

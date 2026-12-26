@@ -102,11 +102,12 @@ impl OpenMftConfig {
         let mut sftp_users = HashSet::new();
 
         for p in &self.partners {
-            if p.id.trim().is_empty() {
-                anyhow::bail!("partner id cannot be empty");
-            }
+            validate_safe_identifier("partner.id", &p.id)?;
             if !partner_ids.insert(&p.id) {
                 anyhow::bail!("duplicate partner id '{}'", p.id);
+            }
+            if let Some(sub) = &p.sftp_home_subdir {
+                validate_safe_identifier("partner.sftp_home_subdir", sub)?;
             }
             if let Some(aid) = &p.as2_id
                 && !aid.is_empty()
@@ -122,32 +123,197 @@ impl OpenMftConfig {
             }
         }
 
+        let cal_names: HashSet<&String> =
+            self.business_calendars.iter().map(|c| &c.name).collect();
         let mut wf_ids = HashSet::new();
         for wf in &self.workflows {
+            validate_safe_identifier("workflow.id", &wf.id)?;
             if !wf_ids.insert(&wf.id) {
                 anyhow::bail!("duplicate workflow id '{}'", wf.id);
             }
-            for step in &wf.steps {
-                if let WorkflowStep::As2Send { partner_id, .. } = step
-                    && !partner_ids.contains(partner_id)
+            match &wf.trigger {
+                WorkflowTrigger::FolderWatch { pattern, .. }
+                    if glob::Pattern::new(pattern).is_err() =>
                 {
                     anyhow::bail!(
-                        "workflow '{}' references unknown AS2 partner '{}'",
+                        "workflow '{}' has invalid folder_watch glob pattern '{}'",
                         wf.id,
-                        partner_id
+                        pattern
                     );
+                }
+                WorkflowTrigger::SftpUpload { path_pattern, .. }
+                    if glob::Pattern::new(path_pattern).is_err() =>
+                {
+                    anyhow::bail!(
+                        "workflow '{}' has invalid sftp_upload glob pattern '{}'",
+                        wf.id,
+                        path_pattern
+                    );
+                }
+                WorkflowTrigger::Schedule {
+                    cron,
+                    calendar,
+                    pattern,
+                    ..
+                } => {
+                    let fields: Vec<&str> = cron.split_whitespace().collect();
+                    if fields.len() != 5 && fields.len() != 6 && fields.len() != 7 {
+                        anyhow::bail!(
+                            "workflow '{}' has invalid cron expression '{}' (expected 5, 6, or 7 fields)",
+                            wf.id,
+                            cron
+                        );
+                    }
+                    if glob::Pattern::new(pattern).is_err() {
+                        anyhow::bail!(
+                            "workflow '{}' has invalid schedule glob pattern '{}'",
+                            wf.id,
+                            pattern
+                        );
+                    }
+                    if let Some(cal_name) = calendar
+                        && !cal_names.contains(cal_name)
+                    {
+                        anyhow::bail!(
+                            "workflow '{}' references unknown business calendar '{cal_name}'",
+                            wf.id
+                        );
+                    }
+                }
+                _ => {}
+            }
+            for step in &wf.steps {
+                match step {
+                    WorkflowStep::As2Send { partner_id, .. }
+                        if !partner_ids.contains(partner_id) =>
+                    {
+                        anyhow::bail!(
+                            "workflow '{}' references unknown AS2 partner '{}'",
+                            wf.id,
+                            partner_id
+                        );
+                    }
+                    WorkflowStep::Rename { template } if template.trim().is_empty() => {
+                        anyhow::bail!("workflow '{}' has empty rename template", wf.id);
+                    }
+                    WorkflowStep::SftpPush { host, username, .. }
+                        if host.trim().is_empty() || username.trim().is_empty() =>
+                    {
+                        anyhow::bail!(
+                            "workflow '{}' has sftp_push with empty host or username",
+                            wf.id
+                        );
+                    }
+                    WorkflowStep::HttpWebhook { url, .. } if url.trim().is_empty() => {
+                        anyhow::bail!("workflow '{}' has http_webhook with empty url", wf.id);
+                    }
+                    _ => {}
                 }
             }
         }
 
-        if self.sftp.enabled && self.sftp.max_connections == 0 {
-            anyhow::bail!("sftp.max_connections must be >= 1");
+        if self.sftp.enabled {
+            if self.sftp.max_connections == 0 {
+                anyhow::bail!("sftp.max_connections must be >= 1");
+            }
+            if self.sftp.auth_rate_limit_per_min == 0 || self.sftp.auth_rate_limit_burst == 0 {
+                anyhow::bail!("sftp auth rate limit settings must be >= 1");
+            }
         }
-        if self.as2.enabled && self.as2.max_message_bytes == 0 {
-            anyhow::bail!("as2.max_message_bytes must be >= 1");
+        if self.as2.enabled {
+            if !self.as2.endpoint_path.starts_with('/') {
+                anyhow::bail!(
+                    "as2.endpoint_path '{}' must start with '/'",
+                    self.as2.endpoint_path
+                );
+            }
+            if self.as2.max_message_bytes == 0 {
+                anyhow::bail!("as2.max_message_bytes must be >= 1");
+            }
+            if self.as2.rate_limit_per_min == 0 || self.as2.rate_limit_burst == 0 {
+                anyhow::bail!("as2 rate limit settings must be >= 1");
+            }
+            if let Some(tls) = &self.as2.tls {
+                if !tls.cert_path.exists() {
+                    anyhow::bail!("as2.tls.cert_path does not exist: {:?}", tls.cert_path);
+                }
+                if !tls.key_path.exists() {
+                    anyhow::bail!("as2.tls.key_path does not exist: {:?}", tls.key_path);
+                }
+            }
+        }
+        if self.ui.enabled
+            && let Some(tls) = &self.ui.tls
+        {
+            if !tls.cert_path.exists() {
+                anyhow::bail!("ui.tls.cert_path does not exist: {:?}", tls.cert_path);
+            }
+            if !tls.key_path.exists() {
+                anyhow::bail!("ui.tls.key_path does not exist: {:?}", tls.key_path);
+            }
         }
         Ok(())
     }
+}
+
+/// Ensure config identifiers used in filesystem paths (`partner.id`, `sftp_home_subdir`, `workflow.id`)
+/// are single-segment safe names with no path separators, `..`, leading dots, or NUL bytes.
+fn validate_safe_identifier(field: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.starts_with('.')
+        || value.contains("..")
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        anyhow::bail!(
+            "{field} '{value}' must be a safe single-segment identifier (alphanumeric, '_', '-', '.', no whitespace)"
+        );
+    }
+    Ok(())
+}
+
+/// Write secret material (private keys, PGP secret keys) atomically with `0o600` permissions on Unix,
+/// ensuring even pre-existing files with looser permissions are atomically replaced with `0o600`.
+pub fn write_secret_file(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let p = path.as_ref();
+    let parent = match p.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            std::fs::create_dir_all(dir)?;
+            dir
+        }
+        _ => Path::new("."),
+    };
+    let tmp = parent.join(format!(".sec.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .with_context(|| format!("failed to create temp secret file {:?}", tmp))?;
+    if let Err(e) = file.write_all(data).and_then(|_| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, p) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,9 +398,9 @@ pub struct As2Config {
     pub key_path: PathBuf,
     #[serde(default = "default_as2_inbox")]
     pub inbox_dir: PathBuf,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub require_signature: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub require_encryption: bool,
     /// Maximum accepted AS2 request body size in bytes (default: 64 MiB)
     #[serde(default = "default_as2_max_bytes")]
@@ -289,8 +455,8 @@ impl Default for As2Config {
             cert_path: default_as2_cert(),
             key_path: default_as2_key(),
             inbox_dir: default_as2_inbox(),
-            require_signature: false,
-            require_encryption: false,
+            require_signature: true,
+            require_encryption: true,
             max_message_bytes: default_as2_max_bytes(),
             tls: None,
             rate_limit_per_min: default_as2_rpm(),
@@ -513,9 +679,12 @@ pub enum WorkflowStep {
         password: Option<String>,
         #[serde(default)]
         private_key_path: Option<PathBuf>,
-        /// Optional pinned SSH host key fingerprint (e.g., "SHA256:...") to prevent MITM
+        /// Pinned SSH host key fingerprint (e.g., "SHA256:...") — required unless allow_insecure_host_key=true
         #[serde(default)]
         host_key_fingerprint: Option<String>,
+        /// Explicit opt-in to bypass SSH host-key verification (NOT recommended in production)
+        #[serde(default)]
+        allow_insecure_host_key: bool,
         remote_dir: String,
     },
     As2Send {
