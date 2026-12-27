@@ -447,9 +447,27 @@ async fn e2e_as2_signed_encrypted_and_signed_mdn_roundtrip() {
         .unwrap();
     assert_eq!(
         reencoded_replay.status().as_u16(),
-        409,
-        "Base64 re-encoded AS2 envelope replay with mutated Message-ID must be rejected with 409"
+        400,
+        "Base64 re-encoded encrypted AS2 envelope replay must be rejected with uniform 400 (no 409 CBC oracle)"
     );
+    assert_eq!(
+        std::fs::read_dir(root.join("hub_inbox/sender_corp"))
+            .unwrap()
+            .count(),
+        3,
+        "replayed encrypted envelope must not write a duplicate file to inbox"
+    );
+
+    // Strict inner MIME header validation must reject CBC-corrupted control/non-ASCII/syntax-broken headers
+    assert!(openmft_as2::mime::validate_strict_decrypted_mime_headers(
+        b"Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=sha-256; boundary=\"----=_OpenMFT_Sig_1\""
+    ).is_ok());
+    assert!(openmft_as2::mime::validate_strict_decrypted_mime_headers(
+        b"Content-Type: multipart/signed; protocol=\"applic\xfe\x01garbage\"; boundary=\"b\""
+    ).is_err());
+    assert!(openmft_as2::mime::validate_strict_decrypted_mime_headers(
+        b"Content-Type: multipart/signed; protocol=\"application/wrong\"; boundary=\"b\""
+    ).is_err());
 
     // And an unauthenticated replay attempt must still be rejected with 400 (never 200)
     let replay_resp = replay_http
@@ -708,6 +726,81 @@ fn audit_regressions_mime_mdn_rename_and_moveit_ordering() {
         )
         .is_err()
     );
+
+    // 21. Encrypted+signed strict enclosure rejects trailing epilogue bytes after `--boundary--`
+    // (defeats CBC block-appending Vaudenay padding oracle), while unencrypted signed MDNs
+    // still accept standard RFC 2046 MIME preambles (e.g. OpenSSL/BouncyCastle/Mendelson)!
+    let id = x509_ops::generate_self_signed_rsa_cert("epilogue.test.local", 365).unwrap();
+    let tmp_ep = TempDir::new().unwrap();
+    let c_p = tmp_ep.path().join("c.pem");
+    let k_p = tmp_ep.path().join("k.pem");
+    std::fs::write(&c_p, &id.cert_pem).unwrap();
+    std::fs::write(&k_p, &id.key_pem).unwrap();
+    let cert = x509_ops::load_certificate(&c_p).unwrap();
+    let key = x509_ops::load_rsa_private_key(&k_p).unwrap();
+    let ent = openmft_as2::mime::build_payload_mime_entity("application/edi-x12", "po.x12", b"abc");
+    let (sig_ct, mut sig_body) =
+        openmft_as2::mime::build_multipart_signed(&ent, &cert, &key).unwrap();
+    assert!(
+        openmft_as2::mime::parse_and_verify_multipart_signed_with_replay_digest(
+            &sig_ct, &sig_body, &cert, true
+        )
+        .is_ok()
+    );
+    // Standard S/MIME preamble MUST be accepted on unencrypted signed MDNs (strict_enclosure=false)
+    let mut with_preamble = b"This is an S/MIME signed message\r\n\r\n".to_vec();
+    with_preamble.extend_from_slice(&sig_body);
+    assert!(
+        openmft_as2::mime::parse_and_verify_multipart_signed(&sig_ct, &with_preamble, &cert)
+            .is_ok(),
+        "unencrypted multipart/signed MDNs must accept standard RFC 2046 MIME preambles"
+    );
+    // Strict encrypted+signed mode MUST reject trailing epilogue bytes
+    sig_body.extend_from_slice(b"CBC_ORACLE_TRAILING_BLOCK");
+    assert!(
+        openmft_as2::mime::parse_and_verify_multipart_signed_with_replay_digest(
+            &sig_ct, &sig_body, &cert, true
+        )
+        .is_err(),
+        "strict multipart/signed must reject trailing epilogue bytes after closing boundary"
+    );
+
+    // 22. RFC 3798 / RFC 5322 folded MDN notification headers must unfold cleanly
+    let folded_mdn = concat!(
+        "--b1\r\nContent-Type: text/plain\r\n\r\nOK\r\n",
+        "--b1\r\nContent-Type: message/disposition-notification\r\n\r\n",
+        "Original-Message-ID:\r\n <folded-msg-99@partner>\r\n",
+        "Disposition:\r\n\tautomatic-action/MDN-sent-automatically; processed\r\n",
+        "Received-Content-MIC:\r\n  AAAA1111==, sha-256\r\n",
+        "--b1--\r\n"
+    );
+    let fmdn = openmft_as2::mime::parse_mdn(
+        "multipart/report; report-type=disposition-notification; boundary=\"b1\"",
+        folded_mdn.as_bytes(),
+        None,
+    )
+    .unwrap();
+    assert!(fmdn.is_processed);
+    assert_eq!(fmdn.original_message_id.as_deref(), Some("<folded-msg-99@partner>"));
+    assert_eq!(fmdn.received_mic.as_deref(), Some("AAAA1111=="));
+
+    // 23. X.509 cert valid_days bounds (0 and u32::MAX must return Err, never panic)
+    assert!(x509_ops::generate_self_signed_rsa_cert("zero.local", 0).is_err());
+    assert!(x509_ops::generate_self_signed_rsa_cert("huge.local", u32::MAX).is_err());
+    assert!(
+        x509_ops::generate_ca_signed_tls_cert("huge.local", &["huge.local"], &[], u32::MAX)
+            .is_err()
+    );
+
+    // 24. EDI rejects smuggled segments outside envelopes (pre-UNB & outside ST/SE)
+    let smuggled_pre_unb = "UNA:+.? 'BGM+380+SMUGGLED'UNB+UNOA:3+A+B+261226:1200+1'UNH+1+INVOIC:D:96A:UN'UNT+2+1'UNZ+1+1'";
+    assert!(!openmft_edi::inspect_edi(smuggled_pre_unb.as_bytes()).valid);
+    let smuggled_x12 = concat!(
+        "ISA*00*          *00*          *ZZ*SENDER_PARTNER *ZZ*OPENMFT_HUB    *261226*1200*U*00401*000000077*0*P*:~",
+        "BEG*00*SMUGGLED~",
+        "GS*PO*A*B*20261226*1200*1*X*004010~ST*850*0001~SE*2*0001~GE*1*1~IEA*1*000000077~"
+    );
+    assert!(!openmft_edi::inspect_edi(smuggled_x12.as_bytes()).valid);
 }
 
 #[tokio::test]

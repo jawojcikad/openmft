@@ -62,7 +62,7 @@ pub fn inspect_edi(payload: &[u8]) -> EdiInspection {
 fn inspect_edifact(text: &str) -> EdiInspection {
     let mut component_sep = ':';
     let mut element_sep = '+';
-    let mut release_char = '?';
+    let mut release_char: Option<char> = Some('?');
     let mut segment_term = '\'';
 
     let body_owned: String;
@@ -93,7 +93,8 @@ fn inspect_edifact(text: &str) -> EdiInspection {
         }
         component_sep = chars[3];
         element_sep = chars[4];
-        release_char = chars[6];
+        // ISO 9735 §6.1: space at UNA position 6 denotes NO release (escape) indicator
+        release_char = if chars[6] == ' ' { None } else { Some(chars[6]) };
         segment_term = chars[8];
         body_owned = text[byte_after_9..].to_string();
         body_owned.as_str()
@@ -111,6 +112,12 @@ fn inspect_edifact(text: &str) -> EdiInspection {
     let mut in_message = false;
     let mut current_msg_ref: Option<String> = None;
     let mut current_msg_segments = 0usize;
+    let mut in_group = false;
+    let mut saw_groups = false;
+    let mut saw_ungrouped_messages = false;
+    let mut group_count = 0usize;
+    let mut current_group_ref: Option<String> = None;
+    let mut current_group_msg_count = 0usize;
     let mut saw_unb = false;
     let mut saw_unz = false;
 
@@ -123,6 +130,10 @@ fn inspect_edifact(text: &str) -> EdiInspection {
         let tag = elements.first().map(|s| s.as_str()).unwrap_or("");
         if saw_unz {
             errors.push(format!("unexpected trailing segment '{tag}' after UNZ"));
+            continue;
+        }
+        if !saw_unb && tag != "UNB" {
+            errors.push(format!("unexpected segment '{tag}' before UNB"));
             continue;
         }
         if in_message {
@@ -149,9 +160,45 @@ fn inspect_edifact(text: &str) -> EdiInspection {
                     }
                 }
             }
+            "UNG" => {
+                if !saw_unb {
+                    errors.push("UNG encountered before UNB".into());
+                }
+                if in_message {
+                    errors.push("UNG encountered inside open UNH message".into());
+                }
+                if in_group {
+                    errors.push("nested UNG without closing UNE".into());
+                }
+                if saw_ungrouped_messages {
+                    errors.push(
+                        "cannot mix UNG functional groups with ungrouped UNH messages in one interchange"
+                            .into(),
+                    );
+                }
+                saw_groups = true;
+                in_group = true;
+                current_group_msg_count = 0;
+                current_group_ref = elements
+                    .get(5)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if current_group_ref.is_none() {
+                    errors.push("UNG missing mandatory functional group reference number".into());
+                }
+            }
             "UNH" => {
                 if !saw_unb {
                     errors.push("UNH encountered before UNB".into());
+                }
+                if saw_groups && !in_group {
+                    errors.push(
+                        "UNH encountered outside UNG/UNE functional group in grouped interchange"
+                            .into(),
+                    );
+                }
+                if !saw_groups {
+                    saw_ungrouped_messages = true;
                 }
                 if in_message {
                     errors.push("nested UNH without closing UNT".into());
@@ -180,6 +227,9 @@ fn inspect_edifact(text: &str) -> EdiInspection {
                     errors.push("UNT encountered without matching UNH".into());
                 } else {
                     message_count += 1;
+                    if in_group {
+                        current_group_msg_count += 1;
+                    }
                     match elements.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
                         Some(declared_str) => match declared_str.parse::<usize>() {
                             Ok(declared) if declared != current_msg_segments => {
@@ -215,6 +265,55 @@ fn inspect_edifact(text: &str) -> EdiInspection {
                     current_msg_ref = None;
                 }
             }
+            "UNE" => {
+                if !saw_unb {
+                    errors.push("UNE encountered before UNB".into());
+                }
+                if in_message {
+                    errors.push("unclosed UNH message before UNE".into());
+                }
+                if !in_group {
+                    errors.push("UNE encountered without matching UNG".into());
+                } else {
+                    group_count += 1;
+                    match elements.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        Some(declared_str) => match declared_str.parse::<usize>() {
+                            Ok(declared) if declared != current_group_msg_count => {
+                                errors.push(format!(
+                                    "UNE message count mismatch: declared {declared}, actual {current_group_msg_count}"
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                errors.push(format!("invalid UNE message count '{declared_str}'"));
+                            }
+                        },
+                        None => errors.push("UNE missing mandatory message count".into()),
+                    }
+                    match (
+                        &current_group_ref,
+                        elements.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(ung_ref), Some(une_ref)) if ung_ref == une_ref => {}
+                        (Some(ung_ref), Some(une_ref)) => {
+                            errors.push(format!(
+                                "UNG/UNE group reference mismatch: {ung_ref} vs {une_ref}"
+                            ));
+                        }
+                        (None, Some(_)) => {
+                            errors.push("UNE cannot match missing UNG group reference".into());
+                        }
+                        (_, None) => {
+                            errors.push(
+                                "UNE missing mandatory functional group reference number".into(),
+                            );
+                        }
+                    }
+                    in_group = false;
+                    current_group_ref = None;
+                    current_group_msg_count = 0;
+                }
+            }
             "UNZ" => {
                 if !saw_unb {
                     errors.push("UNZ encountered before UNB".into());
@@ -222,20 +321,31 @@ fn inspect_edifact(text: &str) -> EdiInspection {
                 if in_message {
                     errors.push("unclosed UNH message before UNZ".into());
                 }
+                if in_group {
+                    errors.push("unclosed UNG functional group before UNZ".into());
+                }
                 saw_unz = true;
+                let expected_unz_count = if saw_groups { group_count } else { message_count };
+                let count_label = if saw_groups {
+                    "functional group"
+                } else {
+                    "message"
+                };
                 match elements.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
                     Some(declared_count) => match declared_count.parse::<usize>() {
-                        Ok(declared) if declared != message_count => {
+                        Ok(declared) if declared != expected_unz_count => {
                             errors.push(format!(
-                                "UNZ message count mismatch: declared {declared}, actual {message_count}"
+                                "UNZ {count_label} count mismatch: declared {declared}, actual {expected_unz_count}"
                             ));
                         }
                         Ok(_) => {}
                         Err(_) => {
-                            errors.push(format!("invalid UNZ message count '{declared_count}'"));
+                            errors.push(format!(
+                                "invalid UNZ {count_label} count '{declared_count}'"
+                            ));
                         }
                     },
-                    None => errors.push("UNZ missing mandatory message count".into()),
+                    None => errors.push(format!("UNZ missing mandatory {count_label} count")),
                 }
                 match (
                     &icn,
@@ -255,7 +365,13 @@ fn inspect_edifact(text: &str) -> EdiInspection {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if !in_message {
+                    errors.push(format!(
+                        "unexpected segment '{tag}' outside UNH/UNT message envelope"
+                    ));
+                }
+            }
         }
     }
 
@@ -264,6 +380,9 @@ fn inspect_edifact(text: &str) -> EdiInspection {
     }
     if in_message {
         errors.push("unterminated UNH message (missing UNT)".into());
+    }
+    if in_group {
+        errors.push("unterminated UNG functional group (missing UNE)".into());
     }
     if !saw_unz {
         errors.push("missing UNZ interchange trailer".into());
@@ -282,7 +401,7 @@ fn inspect_edifact(text: &str) -> EdiInspection {
     }
 }
 
-fn split_edifact_segments(input: &str, term: char, release: char) -> Vec<String> {
+fn split_edifact_segments(input: &str, term: char, release: Option<char>) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut escaped = false;
@@ -290,7 +409,7 @@ fn split_edifact_segments(input: &str, term: char, release: char) -> Vec<String>
         if escaped {
             cur.push(ch);
             escaped = false;
-        } else if ch == release {
+        } else if release == Some(ch) {
             escaped = true;
             cur.push(ch);
         } else if ch == term {
@@ -309,7 +428,7 @@ fn split_edifact_segments(input: &str, term: char, release: char) -> Vec<String>
     out
 }
 
-fn split_edifact_elements(seg: &str, sep: char, release: char) -> Vec<String> {
+fn split_edifact_elements(seg: &str, sep: char, release: Option<char>) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut escaped = false;
@@ -317,7 +436,7 @@ fn split_edifact_elements(seg: &str, sep: char, release: char) -> Vec<String> {
         if escaped {
             cur.push(ch);
             escaped = false;
-        } else if ch == release {
+        } else if release == Some(ch) {
             escaped = true;
         } else if ch == sep {
             out.push(std::mem::take(&mut cur));
@@ -389,6 +508,10 @@ fn inspect_x12(text: &str) -> EdiInspection {
         let tag = *elements.first().unwrap_or(&"");
         if saw_iea {
             errors.push(format!("unexpected trailing segment '{tag}' after IEA"));
+            continue;
+        }
+        if !saw_isa && tag != "ISA" {
+            errors.push(format!("unexpected segment '{tag}' before ISA"));
             continue;
         }
         if in_st {
@@ -582,7 +705,13 @@ fn inspect_x12(text: &str) -> EdiInspection {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if !in_st {
+                    errors.push(format!(
+                        "unexpected segment '{tag}' outside ST/SE transaction set"
+                    ));
+                }
+            }
         }
     }
 
@@ -631,6 +760,11 @@ mod tests {
         assert_eq!(res.receiver_id.as_deref(), Some("RETAIL_BUYER"));
         assert_eq!(res.message_types, vec!["INVOIC"]);
         assert_eq!(res.message_count, 1);
+
+        // ISO 9735 §6.1: space at UNA pos 6 denotes NO release indicator
+        let no_rel = "UNA:+.  'UNB+UNOA:3+ACME CORP+RETAIL BUYER+261226:1200+1'UNH+1+INVOIC:D:96A:UN'BGM+380+INV 123 'UNT+3+1'UNZ+1+1'";
+        let no_rel_res = inspect_edi(no_rel.as_bytes());
+        assert!(no_rel_res.valid, "UNA space release indicator failed: {:?}", no_rel_res.errors);
     }
 
     #[test]
@@ -647,6 +781,49 @@ mod tests {
         let res = inspect_edi(evil.as_bytes());
         assert_eq!(res.standard, EdiStandard::Edifact);
         assert!(!res.valid);
+    }
+
+    #[test]
+    fn validates_edifact_functional_groups() {
+        // Valid ISO 9735 interchange with 1 functional group containing 2 messages:
+        // UNE counts messages (2), UNZ counts functional groups (1).
+        let valid_grouped = concat!(
+            "UNB+UNOA:3+ACME+BUYER+261226:1200+ICN1'",
+            "UNG+INVOIC+ACME+BUYER+261226:1200+GRP1+UN+D:96A'",
+            "UNH+1+INVOIC:D:96A:UN'BGM+380+INV1'UNT+3+1'",
+            "UNH+2+INVOIC:D:96A:UN'BGM+380+INV2'UNT+3+2'",
+            "UNE+2+GRP1'",
+            "UNZ+1+ICN1'"
+        );
+        let res = inspect_edi(valid_grouped.as_bytes());
+        assert!(res.valid, "valid UNG/UNE failed: {:?}", res.errors);
+        assert_eq!(res.message_count, 2);
+
+        // Wrong UNE message count or mismatched UNG/UNE reference must fail
+        let bad_une = concat!(
+            "UNB+UNOA:3+ACME+BUYER+261226:1200+ICN1'",
+            "UNG+INVOIC+ACME+BUYER+261226:1200+GRP1+UN+D:96A'",
+            "UNH+1+INVOIC:D:96A:UN'BGM+380+INV1'UNT+3+1'",
+            "UNE+2+WRONG'",
+            "UNZ+1+ICN1'"
+        );
+        let bad_res = inspect_edi(bad_une.as_bytes());
+        assert!(!bad_res.valid);
+        assert!(bad_res.errors.iter().any(|e| e.contains("UNE message count")));
+        assert!(bad_res.errors.iter().any(|e| e.contains("UNG/UNE group reference")));
+
+        // Mixing direct UNH and UNG functional groups in one interchange must fail
+        let mixed = concat!(
+            "UNB+UNOA:3+ACME+BUYER+261226:1200+ICN1'",
+            "UNH+1+INVOIC:D:96A:UN'BGM+380+INV1'UNT+3+1'",
+            "UNG+INVOIC+ACME+BUYER+261226:1200+GRP1+UN+D:96A'",
+            "UNH+2+INVOIC:D:96A:UN'BGM+380+INV2'UNT+3+2'",
+            "UNE+1+GRP1'",
+            "UNZ+1+ICN1'"
+        );
+        let mixed_res = inspect_edi(mixed.as_bytes());
+        assert!(!mixed_res.valid);
+        assert!(mixed_res.errors.iter().any(|e| e.contains("cannot mix UNG")));
     }
 
     #[test]

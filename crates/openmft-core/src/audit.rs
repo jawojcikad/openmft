@@ -66,6 +66,21 @@ pub struct LedgerStats {
     pub head_hash: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum As2CommitOutcome {
+    Committed,
+    DuplicateMessageId,
+    ReplayedEnvelope,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedWorkflowJob {
+    pub id: i64,
+    pub workflow_id: String,
+    pub input_path: String,
+    pub partner_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowRunRecord {
     pub run_id: String,
@@ -176,6 +191,8 @@ impl AuditLedger {
                 received_at TEXT NOT NULL,
                 PRIMARY KEY (partner_id, envelope_digest)
             );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_as2_seen_envelopes_global
+                ON as2_seen_envelopes(envelope_digest);
 
             CREATE TABLE IF NOT EXISTS workflow_runs (
                 run_id TEXT PRIMARY KEY,
@@ -200,99 +217,135 @@ impl AuditLedger {
                 workflow_id TEXT NOT NULL,
                 input_path TEXT NOT NULL,
                 partner_id TEXT,
+                state TEXT NOT NULL DEFAULT 'pending',
                 enqueued_at TEXT NOT NULL
             );
             "#,
         )?;
+        // Backwards-compatible migration for databases created before `workflow_queue.state`
+        let _ = conn.execute(
+            "ALTER TABLE workflow_queue ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'",
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    pub fn record(&self, new_ev: NewAuditEvent) -> Result<AuditEvent> {
+    /// Atomically claim AS2 replay protection digests + Message-ID, reveal `staged_tmp_path`
+    /// into `final_inbox_path` via `hard_link` AFTER replay checks pass and BEFORE `tx.commit()`,
+    /// insert the hash-chained audit event, and enqueue matching `As2Receive` workflow jobs inside
+    /// a **single** `BEGIN IMMEDIATE` SQLite transaction.
+    ///
+    /// Guarantees:
+    /// - Replayed/rejected payloads NEVER appear as visible files in `partner_inbox`.
+    /// - `final_inbox_path` is materialized and synced on disk BEFORE `tx.commit()` makes
+    ///   any `workflow_queue` job visible to worker tasks (eliminates `ENOENT` burst race).
+    /// - Any `hard_link` or `tx.commit()` failure rolls back cleanly without orphan inbox files
+    ///   or poisoned replay entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_as2_receive(
+        &self,
+        partner_id: &str,
+        message_id: &str,
+        replay_digests: &[String],
+        burn_envelopes_on_dup_mid: bool,
+        staged_tmp_path: &Path,
+        final_inbox_path: &Path,
+        new_ev: NewAuditEvent,
+        jobs: &[(String, String, Option<String>)],
+    ) -> Result<As2CommitOutcome> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_rfc = Utc::now().to_rfc3339();
 
-        let prev_hash: String = tx
-            .query_row(
-                "SELECT entry_hash FROM audit_events ORDER BY seq DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| GENESIS_HASH.to_string());
+        // 1. Claim canonical cryptographic envelope digest(s) FIRST
+        for d in replay_digests {
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO as2_seen_envelopes (partner_id, envelope_digest, received_at) VALUES (?1, ?2, ?3)",
+                params![partner_id, d, &now_rfc],
+            )?;
+            if changed == 0 {
+                // Transaction drops & rolls back any earlier partial inserts automatically
+                return Ok(As2CommitOutcome::ReplayedEnvelope);
+            }
+        }
 
-        let event_id = Uuid::new_v4().to_string();
-        let timestamp = Utc::now().to_rfc3339();
-        let detail_json = serde_json::to_string(&new_ev.detail)?;
-
-        let entry_hash = compute_entry_hash(
-            &event_id,
-            &timestamp,
-            &new_ev.protocol,
-            &new_ev.action,
-            &new_ev.direction,
-            new_ev.partner_id.as_deref(),
-            new_ev.filename.as_deref(),
-            new_ev.bytes,
-            new_ev.sha256.as_deref(),
-            new_ev.mic.as_deref(),
-            new_ev.mdn_status.as_deref(),
-            &new_ev.status,
-            &detail_json,
-            &prev_hash,
-        );
-
-        tx.execute(
-            r#"
-            INSERT INTO audit_events (
-                event_id, timestamp, protocol, action, direction, partner_id,
-                filename, bytes, sha256, mic, mdn_status, status, detail_json,
-                prev_hash, entry_hash
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-            "#,
-            params![
-                event_id,
-                timestamp,
-                new_ev.protocol,
-                new_ev.action,
-                new_ev.direction,
-                new_ev.partner_id,
-                new_ev.filename,
-                new_ev.bytes.map(|b| b as i64),
-                new_ev.sha256,
-                new_ev.mic,
-                new_ev.mdn_status,
-                new_ev.status,
-                detail_json,
-                prev_hash,
-                entry_hash,
-            ],
+        // 2. Claim (partner_id, message_id)
+        let mid_changed = tx.execute(
+            "INSERT OR IGNORE INTO as2_seen_messages (partner_id, message_id, received_at) VALUES (?1, ?2, ?3)",
+            params![partner_id, message_id, &now_rfc],
         )?;
-        let seq = tx.last_insert_rowid();
-        tx.commit()?;
+        if mid_changed == 0 {
+            if burn_envelopes_on_dup_mid && !replay_digests.is_empty() {
+                // Keep encrypted CEK digests burned against repeated CBC oracle probing
+                tx.commit()?;
+            }
+            return Ok(As2CommitOutcome::DuplicateMessageId);
+        }
 
-        Ok(AuditEvent {
-            seq,
-            event_id,
-            timestamp,
-            protocol: new_ev.protocol,
-            action: new_ev.action,
-            direction: new_ev.direction,
-            partner_id: new_ev.partner_id,
-            filename: new_ev.filename,
-            bytes: new_ev.bytes,
-            sha256: new_ev.sha256,
-            mic: new_ev.mic,
-            mdn_status: new_ev.mdn_status,
-            status: new_ev.status,
-            detail_json,
-            prev_hash,
-            entry_hash,
-        })
+        // 3. Record hash-chained audit event
+        insert_audit_event_in_tx(&tx, &new_ev)?;
+
+        // 4. Enqueue matching workflow jobs
+        for (wf_id, input_path, pid) in jobs {
+            tx.execute(
+                "INSERT INTO workflow_queue (workflow_id, input_path, partner_id, state, enqueued_at) VALUES (?1, ?2, ?3, 'pending', ?4)",
+                params![wf_id, input_path, pid.as_deref(), &now_rfc],
+            )?;
+        }
+
+        // 5. Materialize `final_inbox_path` via hard_link BEFORE committing SQLite so workflow
+        //    workers can NEVER observe a committed `workflow_queue` row before the file exists!
+        //    If hard_link fails, `tx` drops and rolls back all replay/audit/queue inserts.
+        std::fs::hard_link(staged_tmp_path, final_inbox_path).with_context(|| {
+            format!(
+                "failed to hard_link staged AS2 payload {:?} -> {:?}",
+                staged_tmp_path, final_inbox_path
+            )
+        })?;
+
+        if let Err(e) = tx.commit() {
+            let _ = std::fs::remove_file(final_inbox_path);
+            return Err(e.into());
+        }
+        // Unlink staging temp file immediately after commit so even async task cancellation leaks nothing
+        let _ = std::fs::remove_file(staged_tmp_path);
+        Ok(As2CommitOutcome::Committed)
+    }
+
+    /// Atomically record a hash-chained audit event AND enqueue zero or more workflow jobs
+    /// in a single `BEGIN IMMEDIATE` SQLite transaction. If persistence fails, neither the audit
+    /// row nor the queued jobs are committed, allowing callers to fail before acknowledging partners.
+    pub fn record_and_enqueue_workflows(
+        &self,
+        new_ev: NewAuditEvent,
+        jobs: &[(String, String, Option<String>)],
+    ) -> Result<AuditEvent> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ev = insert_audit_event_in_tx(&tx, &new_ev)?;
+
+        let enqueued_at = Utc::now().to_rfc3339();
+        for (wf_id, input_path, partner_id) in jobs {
+            tx.execute(
+                "INSERT INTO workflow_queue (workflow_id, input_path, partner_id, state, enqueued_at) VALUES (?1, ?2, ?3, 'pending', ?4)",
+                params![wf_id, input_path, partner_id.as_deref(), enqueued_at],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(ev)
+    }
+
+    pub fn record(&self, new_ev: NewAuditEvent) -> Result<AuditEvent> {
+        self.record_and_enqueue_workflows(new_ev, &[])
     }
 
     pub fn verify_chain(&self) -> Result<ChainVerificationReport> {
@@ -612,6 +665,24 @@ impl AuditLedger {
         Ok(())
     }
 
+    /// Check whether a canonical cryptographic AS2 envelope digest has already been recorded
+    /// globally across the hub (used before MIME header parsing / signature verification to
+    /// short-circuit chosen-ciphertext replay probing on encrypted CMS envelopes).
+    pub fn is_as2_envelope_seen(&self, envelope_digest: &str) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM as2_seen_envelopes WHERE envelope_digest = ?1 LIMIT 1",
+                params![envelope_digest],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
     /// Atomically claim a canonical cryptographic AS2 envelope digest in an isolated table
     /// (separate from attacker-controlled `Message-ID` strings).
     pub fn claim_as2_envelope(&self, partner_id: &str, envelope_digest: &str) -> Result<bool> {
@@ -652,34 +723,173 @@ impl AuditLedger {
             .lock()
             .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
         conn.execute(
-            "INSERT INTO workflow_queue (workflow_id, input_path, partner_id, enqueued_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO workflow_queue (workflow_id, input_path, partner_id, state, enqueued_at) VALUES (?1, ?2, ?3, 'pending', ?4)",
             params![workflow_id, input_path, partner_id, Utc::now().to_rfc3339()],
         )?;
         Ok(conn.last_insert_rowid())
     }
 
-    /// Atomically pop the oldest pending workflow job from the durable SQLite queue.
-    pub fn dequeue_workflow_job(&self) -> Result<Option<(String, String, Option<String>)>> {
+    /// Compute the list of `(workflow_id, input_path, partner_id)` jobs for enabled `SftpUpload`
+    /// workflows matching `(partner_id, virtual_path, local_path)`.
+    pub fn matching_sftp_workflow_jobs(
+        config: &crate::OpenMftConfig,
+        partner_id: &str,
+        virtual_path: &str,
+        local_path: &Path,
+    ) -> Vec<(String, String, Option<String>)> {
+        let fname = local_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(virtual_path);
+        let path_str = local_path.to_string_lossy().to_string();
+        let mut jobs = Vec::new();
+        for wf in config.workflows.iter().filter(|w| w.enabled) {
+            if let crate::WorkflowTrigger::SftpUpload {
+                partner_id: filter_pid,
+                path_pattern,
+            } = &wf.trigger
+            {
+                let partner_ok = filter_pid
+                    .as_deref()
+                    .map(|p| p == partner_id)
+                    .unwrap_or(true);
+                let pat_ok = glob::Pattern::new(path_pattern)
+                    .map(|p| p.matches(fname) || p.matches(virtual_path))
+                    .unwrap_or(false);
+                if partner_ok && pat_ok {
+                    jobs.push((wf.id.clone(), path_str.clone(), Some(partner_id.to_string())));
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Compute the list of `(workflow_id, input_path, partner_id)` jobs for enabled `As2Receive`
+    /// workflows matching `partner_id`.
+    pub fn matching_as2_workflow_jobs(
+        config: &crate::OpenMftConfig,
+        partner_id: &str,
+        local_path: &Path,
+    ) -> Vec<(String, String, Option<String>)> {
+        let path_str = local_path.to_string_lossy().to_string();
+        let mut jobs = Vec::new();
+        for wf in config.workflows.iter().filter(|w| w.enabled) {
+            if let crate::WorkflowTrigger::As2Receive {
+                partner_id: filter_pid,
+            } = &wf.trigger
+            {
+                let partner_ok = filter_pid
+                    .as_deref()
+                    .map(|p| p == partner_id)
+                    .unwrap_or(true);
+                if partner_ok {
+                    jobs.push((wf.id.clone(), path_str.clone(), Some(partner_id.to_string())));
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Durably enqueue all enabled `SftpUpload` workflows matching `(partner_id, virtual_path, local_path)`.
+    pub fn enqueue_matching_sftp_workflows(
+        &self,
+        config: &crate::OpenMftConfig,
+        partner_id: &str,
+        virtual_path: &str,
+        local_path: &Path,
+    ) -> Result<usize> {
+        let jobs = Self::matching_sftp_workflow_jobs(config, partner_id, virtual_path, local_path);
+        for (wf_id, path_str, pid) in &jobs {
+            self.enqueue_workflow_job(wf_id, path_str, pid.as_deref())?;
+        }
+        Ok(jobs.len())
+    }
+
+    /// Durably enqueue all enabled `As2Receive` workflows matching `partner_id`.
+    pub fn enqueue_matching_as2_workflows(
+        &self,
+        config: &crate::OpenMftConfig,
+        partner_id: &str,
+        local_path: &Path,
+    ) -> Result<usize> {
+        let jobs = Self::matching_as2_workflow_jobs(config, partner_id, local_path);
+        for (wf_id, path_str, pid) in &jobs {
+            self.enqueue_workflow_job(wf_id, path_str, pid.as_deref())?;
+        }
+        Ok(jobs.len())
+    }
+
+    /// Reset any stale `in_progress` workflow jobs back to `pending` on daemon startup
+    /// so jobs interrupted by a crash or restart are reliably replayed.
+    pub fn reset_inflight_workflow_jobs(&self) -> Result<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        let changed = conn.execute(
+            "UPDATE workflow_queue SET state = 'pending' WHERE state = 'in_progress'",
+            [],
+        )?;
+        Ok(changed)
+    }
+
+    /// Atomically lease the oldest `pending` workflow job by transitioning it to `in_progress`.
+    /// Call `ack_workflow_job(id)` ONLY after execution completes or writes to DLQ.
+    pub fn dequeue_workflow_job(&self) -> Result<Option<QueuedWorkflowJob>> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(i64, String, String, Option<String>)> = tx
+        let row: Option<QueuedWorkflowJob> = tx
             .query_row(
-                "SELECT id, workflow_id, input_path, partner_id FROM workflow_queue ORDER BY id ASC LIMIT 1",
+                "SELECT id, workflow_id, input_path, partner_id FROM workflow_queue WHERE state = 'pending' ORDER BY id ASC LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok(QueuedWorkflowJob {
+                        id: r.get(0)?,
+                        workflow_id: r.get(1)?,
+                        input_path: r.get(2)?,
+                        partner_id: r.get(3)?,
+                    })
+                },
             )
             .optional()?;
-        if let Some((id, workflow_id, input_path, partner_id)) = row {
-            tx.execute("DELETE FROM workflow_queue WHERE id = ?1", params![id])?;
+        if let Some(job) = row {
+            tx.execute(
+                "UPDATE workflow_queue SET state = 'in_progress' WHERE id = ?1",
+                params![job.id],
+            )?;
             tx.commit()?;
-            Ok(Some((workflow_id, input_path, partner_id)))
+            Ok(Some(job))
         } else {
             tx.commit()?;
             Ok(None)
         }
+    }
+
+    /// Acknowledge completion (or DLQ persistence) of a leased workflow job by removing it.
+    pub fn ack_workflow_job(&self, job_id: i64) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        conn.execute("DELETE FROM workflow_queue WHERE id = ?1", params![job_id])?;
+        Ok(())
+    }
+
+    /// Transition a leased workflow job to a terminal error state (e.g. `'dlq_failed'`) instead of
+    /// deleting it when dead-letter persistence fails, preserving operator visibility and replayability.
+    pub fn mark_workflow_job_state(&self, job_id: i64, state: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger mutex poisoned"))?;
+        conn.execute(
+            "UPDATE workflow_queue SET state = ?1 WHERE id = ?2",
+            params![state, job_id],
+        )?;
+        Ok(())
     }
 
     /// Test helper: directly execute SQL (e.g., to simulate database tampering in tests).
@@ -689,6 +899,88 @@ impl AuditLedger {
         conn.execute(sql, [])?;
         Ok(())
     }
+}
+
+fn insert_audit_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    new_ev: &NewAuditEvent,
+) -> Result<AuditEvent> {
+    let prev_hash: String = tx
+        .query_row(
+            "SELECT entry_hash FROM audit_events ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| GENESIS_HASH.to_string());
+
+    let event_id = Uuid::new_v4().to_string();
+    let timestamp = Utc::now().to_rfc3339();
+    let detail_json = serde_json::to_string(&new_ev.detail)?;
+
+    let entry_hash = compute_entry_hash(
+        &event_id,
+        &timestamp,
+        &new_ev.protocol,
+        &new_ev.action,
+        &new_ev.direction,
+        new_ev.partner_id.as_deref(),
+        new_ev.filename.as_deref(),
+        new_ev.bytes,
+        new_ev.sha256.as_deref(),
+        new_ev.mic.as_deref(),
+        new_ev.mdn_status.as_deref(),
+        &new_ev.status,
+        &detail_json,
+        &prev_hash,
+    );
+
+    tx.execute(
+        r#"
+        INSERT INTO audit_events (
+            event_id, timestamp, protocol, action, direction, partner_id,
+            filename, bytes, sha256, mic, mdn_status, status, detail_json,
+            prev_hash, entry_hash
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        "#,
+        params![
+            event_id,
+            timestamp,
+            new_ev.protocol,
+            new_ev.action,
+            new_ev.direction,
+            new_ev.partner_id,
+            new_ev.filename,
+            new_ev.bytes.map(|b| b as i64),
+            new_ev.sha256,
+            new_ev.mic,
+            new_ev.mdn_status,
+            new_ev.status,
+            detail_json,
+            prev_hash,
+            entry_hash,
+        ],
+    )?;
+    let seq = tx.last_insert_rowid();
+
+    Ok(AuditEvent {
+        seq,
+        event_id,
+        timestamp,
+        protocol: new_ev.protocol.clone(),
+        action: new_ev.action.clone(),
+        direction: new_ev.direction.clone(),
+        partner_id: new_ev.partner_id.clone(),
+        filename: new_ev.filename.clone(),
+        bytes: new_ev.bytes,
+        sha256: new_ev.sha256.clone(),
+        mic: new_ev.mic.clone(),
+        mdn_status: new_ev.mdn_status.clone(),
+        status: new_ev.status.clone(),
+        detail_json,
+        prev_hash,
+        entry_hash,
+    })
 }
 
 fn map_audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> {

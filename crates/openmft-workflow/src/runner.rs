@@ -1,4 +1,4 @@
-use crate::engine::execute_workflow_on_file;
+use crate::engine::{DlqPersistenceError, execute_workflow_on_file};
 use chrono::Utc;
 use cron::Schedule;
 use glob::Pattern;
@@ -33,8 +33,16 @@ pub fn start_workflow_daemons(
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
 
-    // Shared durable job dispatcher: unbounded MPSC -> SQLite workflow_queue -> Notify -> 16 workers.
-    // Guarantees acknowledged SFTP/AS2 transfers are never dropped by EventBus backpressure.
+    // Recover any workflow jobs left `in_progress` by an unexpected crash or restart
+    if let Ok(recovered) = ledger.reset_inflight_workflow_jobs()
+        && recovered > 0
+    {
+        info!(recovered, "re-queued interrupted in-flight workflow jobs");
+    }
+
+    // Shared durable job dispatcher: unbounded MPSC -> SQLite workflow_queue (leased) -> Notify -> 16 workers.
+    // Note: SFTP and AS2 servers persist matching jobs directly into SQLite `workflow_queue` BEFORE
+    // acknowledging the partner, and use EventBus as a fast wakeup signal.
     let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedJob>();
     let work_notify = Arc::new(Notify::new());
 
@@ -61,7 +69,7 @@ pub fn start_workflow_daemons(
         }));
     }
 
-    // 0B. Bounded worker pool (MAX_CONCURRENT_WATCH_RUNS) draining SQLite workflow_queue
+    // 0B. Bounded worker pool (MAX_CONCURRENT_WATCH_RUNS) leasing & acking SQLite workflow_queue
     for _ in 0..MAX_CONCURRENT_WATCH_RUNS {
         let cfg = config.clone();
         let l = ledger.clone();
@@ -77,114 +85,73 @@ pub fn start_workflow_daemons(
                     .ok()
                     .and_then(|r| r.ok())
                     .flatten();
-                let Some((wf_id, path_str, partner_id)) = popped else {
+                let Some(job) = popped else {
                     notified.await;
                     continue;
                 };
                 // Wake another idle worker if more jobs may remain queued
                 notify.notify_one();
-                let Some(wf) = cfg
+                let mut dlq_failed = false;
+                if let Some(wf) = cfg
                     .workflows
                     .iter()
-                    .find(|w| w.enabled && w.id == wf_id)
+                    .find(|w| w.enabled && w.id == job.workflow_id)
                     .cloned()
-                else {
-                    continue;
-                };
-                let lp = PathBuf::from(path_str);
-                if let Err(e) = execute_workflow_on_file(
-                    &cfg,
-                    &wf,
-                    &lp,
-                    partner_id.as_deref(),
-                    None,
-                    &l,
-                    Some(&bus),
-                )
-                .await
                 {
-                    warn!(workflow = %wf.id, file = ?lp, "workflow execution error: {e}");
+                    let lp = PathBuf::from(&job.input_path);
+                    if let Err(e) = execute_workflow_on_file(
+                        &cfg,
+                        &wf,
+                        &lp,
+                        job.partner_id.as_deref(),
+                        None,
+                        &l,
+                        Some(&bus),
+                    )
+                    .await
+                    {
+                        if e.downcast_ref::<DlqPersistenceError>().is_some() {
+                            dlq_failed = true;
+                        }
+                        warn!(workflow = %wf.id, file = ?lp, "workflow execution error: {e}");
+                    }
                 }
+                // Acknowledge & delete from SQLite ONLY if execution succeeded or DLQ persisted safely;
+                // if DLQ persistence failed, retain the job in `dlq_failed` state for operator recovery!
+                let l_ack = l.clone();
+                let job_id = job.id;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if dlq_failed {
+                        l_ack.mark_workflow_job_state(job_id, "dlq_failed")
+                    } else {
+                        l_ack.ack_workflow_job(job_id)
+                    }
+                })
+                .await;
             }
         }));
     }
     // Kick workers once at startup to drain any jobs persisted before a restart
     work_notify.notify_waiters();
 
-    // 1. Event-driven workflows (SFTP upload & AS2 receive) — strictly non-blocking drain!
+    // 1. EventBus fast-wakeup listener: SFTP & AS2 already persisted matching jobs into SQLite
+    // `workflow_queue` prior to partner acknowledgement; this simply wakes idle workers immediately
+    // (and wakes them on lag too so zero persisted jobs ever wait).
     {
-        let cfg = config.clone();
         let mut rx = events.subscribe();
-        let tx = job_tx.clone();
+        let notify = work_notify.clone();
         handles.push(tokio::spawn(async move {
             loop {
-                let ev = match rx.recv().await {
-                    Ok(ev) => ev,
+                match rx.recv().await {
+                    Ok(MftEvent::SftpUploaded { .. } | MftEvent::As2Received { .. }) => {
+                        notify.notify_waiters();
+                    }
+                    Ok(MftEvent::WorkflowCompleted { .. }) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(skipped, "workflow event bus lagged; resuming subscription");
-                        continue;
+                        warn!(skipped, "workflow event bus lagged; waking workers to drain durable queue");
+                        notify.notify_waiters();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                };
-                match ev {
-                    MftEvent::SftpUploaded {
-                        partner_id,
-                        virtual_path,
-                        local_path,
-                        ..
-                    } => {
-                        for wf in cfg.workflows.iter().filter(|w| w.enabled) {
-                            if let WorkflowTrigger::SftpUpload {
-                                partner_id: filter_pid,
-                                path_pattern,
-                            } = &wf.trigger
-                            {
-                                let partner_ok = filter_pid
-                                    .as_deref()
-                                    .map(|p| p == partner_id)
-                                    .unwrap_or(true);
-                                let fname = local_path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(&virtual_path);
-                                let pat_ok = Pattern::new(path_pattern)
-                                    .map(|p| p.matches(fname) || p.matches(&virtual_path))
-                                    .unwrap_or(false);
-                                if partner_ok && pat_ok {
-                                    let _ = tx.send(QueuedJob {
-                                        workflow_id: wf.id.clone(),
-                                        input_path: local_path.clone(),
-                                        partner_id: Some(partner_id.clone()),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    MftEvent::As2Received {
-                        partner_id,
-                        local_path,
-                        ..
-                    } => {
-                        for wf in cfg.workflows.iter().filter(|w| w.enabled) {
-                            if let WorkflowTrigger::As2Receive {
-                                partner_id: filter_pid,
-                            } = &wf.trigger
-                            {
-                                let partner_ok = filter_pid
-                                    .as_deref()
-                                    .map(|p| p == partner_id)
-                                    .unwrap_or(true);
-                                if partner_ok {
-                                    let _ = tx.send(QueuedJob {
-                                        workflow_id: wf.id.clone(),
-                                        input_path: local_path.clone(),
-                                        partner_id: Some(partner_id.clone()),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    MftEvent::WorkflowCompleted { .. } => {}
                 }
             }
         }));
@@ -388,12 +355,4 @@ fn evict_oldest_signatures<K: Clone + Eq + std::hash::Hash>(
     }
 }
 
-/// Convert standard 5-field Unix cron ("0 6 * * MON-FRI") into 6-field cron ("0 0 6 * * MON-FRI").
-pub fn normalize_cron_expr(expr: &str) -> String {
-    let fields: Vec<&str> = expr.split_whitespace().collect();
-    if fields.len() == 5 {
-        format!("0 {}", fields.join(" "))
-    } else {
-        expr.trim().to_string()
-    }
-}
+pub use openmft_core::config::normalize_cron_expr;

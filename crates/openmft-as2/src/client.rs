@@ -31,6 +31,9 @@ pub async fn send_as2_message(
     req: As2SendRequest,
     ledger: Option<&AuditLedger>,
 ) -> Result<As2SendOutcome> {
+    if !partner.enabled {
+        return Err(anyhow!("partner '{}' is disabled", partner.id));
+    }
     let partner_as2_id = partner
         .as2_id
         .as_deref()

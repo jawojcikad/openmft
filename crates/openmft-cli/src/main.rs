@@ -138,8 +138,8 @@ enum KeygenKind {
         #[arg(long)]
         out_prefix: PathBuf,
     },
-    /// Hash a partner SFTP password using Argon2id
-    PasswordHash { password: String },
+    /// Hash a partner SFTP password using Argon2id (reads password from stdin to avoid argv/ps exposure)
+    PasswordHash,
 }
 
 #[derive(Subcommand)]
@@ -191,7 +191,7 @@ async fn main() -> Result<()> {
                 {
                     std::fs::create_dir_all(p)?;
                 }
-                std::fs::write(&out_path, &res.yaml)?;
+                config::write_secret_file(&out_path, res.yaml.as_bytes())?;
                 println!("Wrote migrated OpenMFT config to {}", out_path.display());
             } else {
                 println!("{}", res.yaml);
@@ -338,8 +338,20 @@ async fn main() -> Result<()> {
                 println!("  Leaf:    {}", cert_path.display());
                 println!("  Key:     {}", key_path.display());
             }
-            KeygenKind::PasswordHash { password } => {
-                println!("{}", config::hash_password(&password)?);
+            KeygenKind::PasswordHash => {
+                use std::io::BufRead;
+                let mut line = String::new();
+                std::io::stdin()
+                    .lock()
+                    .read_line(&mut line)
+                    .context("failed to read password from stdin")?;
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed.is_empty() {
+                    anyhow::bail!(
+                        "no password provided on stdin (usage: printf '%s\\n' \"$PASS\" | openmft keygen password-hash)"
+                    );
+                }
+                println!("{}", config::hash_password(trimmed)?);
             }
         },
         Commands::Edi { action } => match action {
@@ -512,10 +524,28 @@ async fn cmd_serve(cfg_path: PathBuf) -> Result<()> {
         "OpenMFT gateway ready (press Ctrl+C to stop)"
     );
 
-    tokio::signal::ctrl_c().await?;
+    wait_for_shutdown_signal().await?;
     info!("Shutting down OpenMFT...");
     for h in handles {
         h.abort();
     }
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())
+            .context("failed to register SIGTERM handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res.context("SIGINT handler failed")?,
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.context("SIGINT handler failed")
+    }
 }

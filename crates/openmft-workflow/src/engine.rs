@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use openmft_as2::{As2SendRequest, send_as2_message};
 use openmft_core::{
@@ -18,6 +18,16 @@ use uuid::Uuid;
 
 const MAX_DECOMPRESS_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB zip-bomb protection
 const MAX_WORKFLOW_INPUT_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB OOM protection
+const MAX_OUTPUT_FILENAME_LEN: usize = 180; // Leaves safe headroom under NAME_MAX (255) for prefixes/suffixes
+
+/// Returned (wrapped in `anyhow::Error`) when a workflow failed AND persisting the payload
+/// to its configured `dead_letter_dir` also failed, signalling the runner NOT to delete the job.
+#[derive(Debug, thiserror::Error)]
+#[error("workflow failed ({workflow_err}) and dead-letter write also failed ({dlq_err})")]
+pub struct DlqPersistenceError {
+    pub workflow_err: String,
+    pub dlq_err: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepExecutionLog {
@@ -58,27 +68,79 @@ pub async fn execute_workflow_on_file(
         .map(PathBuf::from)
         .unwrap_or_else(|| config.data_dir.join("shadow").join(&workflow.id));
 
-    // Single-open bounded read prevents TOCTOU OOM if the file grows between stat() and read()
-    let file = tokio::fs::File::open(input_path)
-        .await
-        .with_context(|| format!("failed to open workflow input {:?}", input_path))?;
-    let mut initial_bytes = Vec::new();
-    let mut limited = tokio::io::AsyncReadExt::take(file, MAX_WORKFLOW_INPUT_BYTES + 1);
-    tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut initial_bytes)
-        .await
-        .with_context(|| format!("failed to read workflow input {:?}", input_path))?;
-    if initial_bytes.len() as u64 > MAX_WORKFLOW_INPUT_BYTES {
-        return Err(anyhow!(
-            "workflow input {:?} exceeds maximum limit ({MAX_WORKFLOW_INPUT_BYTES} bytes)",
-            input_path
-        ));
-    }
-    let input_sha256 = sha256_hex(&initial_bytes);
     let initial_name = input_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("payload.dat")
         .to_string();
+
+    // Single-open bounded read prevents TOCTOU OOM if the file grows between stat() and read().
+    // Record any pre-execution input error in both `workflow_runs` and the hash-chained audit ledger!
+    let read_input_res: Result<Vec<u8>> = async {
+        let file = tokio::fs::File::open(input_path)
+            .await
+            .with_context(|| format!("failed to open workflow input {:?}", input_path))?;
+        let mut buf = Vec::new();
+        let mut limited = tokio::io::AsyncReadExt::take(file, MAX_WORKFLOW_INPUT_BYTES + 1);
+        tokio::io::AsyncReadExt::read_to_end(&mut limited, &mut buf)
+            .await
+            .with_context(|| format!("failed to read workflow input {:?}", input_path))?;
+        if buf.len() as u64 > MAX_WORKFLOW_INPUT_BYTES {
+            return Err(anyhow!(
+                "workflow input {:?} exceeds maximum limit ({MAX_WORKFLOW_INPUT_BYTES} bytes)",
+                input_path
+            ));
+        }
+        Ok(buf)
+    }
+    .await;
+
+    let initial_bytes = match read_input_res {
+        Ok(b) => b,
+        Err(err) => {
+            let finished_at = Utc::now().to_rfc3339();
+            let fail_run = WorkflowRunRecord {
+                run_id: run_id.clone(),
+                workflow_id: workflow.id.clone(),
+                started_at,
+                finished_at,
+                status: "failed".into(),
+                shadow_mode,
+                input_file: input_path.display().to_string(),
+                input_sha256: String::new(),
+                output_file: None,
+                output_sha256: None,
+                steps_json: "[]".into(),
+                error_message: Some(err.to_string()),
+            };
+            let fail_ev = NewAuditEvent {
+                protocol: "workflow".into(),
+                action: "run".into(),
+                direction: "internal".into(),
+                partner_id: partner_id.map(str::to_string),
+                filename: Some(initial_name),
+                bytes: None,
+                sha256: None,
+                mic: None,
+                mdn_status: None,
+                status: "failed".into(),
+                detail: serde_json::json!({
+                    "run_id": run_id,
+                    "workflow_id": workflow.id,
+                    "stage": "input_read",
+                    "error": err.to_string(),
+                }),
+            };
+            let l_bg = ledger.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = l_bg.record_workflow_run(&fail_run);
+                let _ = l_bg.record(fail_ev);
+            })
+            .await;
+            return Err(err);
+        }
+    };
+    let input_sha256 = sha256_hex(&initial_bytes);
 
     let max_attempts = workflow.retry.max_attempts.max(1);
     let mut backoff = workflow.retry.initial_backoff_ms.max(50);
@@ -116,8 +178,7 @@ pub async fn execute_workflow_on_file(
                     steps_json: serde_json::to_string(&step_logs)?,
                     error_message: None,
                 };
-                let _ = ledger.record_workflow_run(&record);
-                let _ = ledger.record(NewAuditEvent {
+                let audit_ev = NewAuditEvent {
                     protocol: "workflow".into(),
                     action: if shadow_mode { "shadow_run" } else { "run" }.into(),
                     direction: "internal".into(),
@@ -135,7 +196,13 @@ pub async fn execute_workflow_on_file(
                         "shadow_mode": shadow_mode,
                         "steps": step_logs,
                     }),
-                });
+                };
+                let l_bg = ledger.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = l_bg.record_workflow_run(&record);
+                    let _ = l_bg.record(audit_ev);
+                })
+                .await;
                 if let Some(bus) = events {
                     bus.publish(MftEvent::WorkflowCompleted {
                         workflow_id: workflow.id.clone(),
@@ -169,15 +236,27 @@ pub async fn execute_workflow_on_file(
     }
 
     let err = last_err.unwrap_or_else(|| anyhow!("workflow failed without error detail"));
-    // Write to dead-letter directory if configured
+    // Write to dead-letter directory atomically if configured; NEVER silently discard DLQ write failures!
+    let mut dlq_saved_path: Option<PathBuf> = None;
+    let mut dlq_error: Option<String> = None;
     if let Some(dlq) = &workflow.retry.dead_letter_dir {
-        let _ = tokio::fs::create_dir_all(dlq).await;
-        let dlq_path = dlq.join(format!("{}_{}", run_id, initial_name));
-        let _ = tokio::fs::write(&dlq_path, &initial_bytes).await;
+        let safe_dlq_name = sanitize_output_filename(&initial_name);
+        let dlq_path = dlq.join(format!("{}_{}", run_id, safe_dlq_name));
+        let dlq_res: Result<()> = async {
+            tokio::fs::create_dir_all(dlq).await?;
+            atomic_write_file(dlq, &dlq_path, &initial_bytes).await
+        }
+        .await;
+        match dlq_res {
+            Ok(()) => dlq_saved_path = Some(dlq_path),
+            Err(e) => {
+                dlq_error = Some(e.to_string());
+            }
+        }
     }
 
     let finished_at = Utc::now().to_rfc3339();
-    let _ = ledger.record_workflow_run(&WorkflowRunRecord {
+    let fail_run = WorkflowRunRecord {
         run_id: run_id.clone(),
         workflow_id: workflow.id.clone(),
         started_at,
@@ -186,12 +265,15 @@ pub async fn execute_workflow_on_file(
         shadow_mode,
         input_file: input_path.display().to_string(),
         input_sha256,
-        output_file: None,
+        output_file: dlq_saved_path.as_ref().map(|p| p.display().to_string()),
         output_sha256: None,
         steps_json: "[]".into(),
-        error_message: Some(err.to_string()),
-    });
-    let _ = ledger.record(NewAuditEvent {
+        error_message: Some(match &dlq_error {
+            Some(de) => format!("{err}; DLQ write failed: {de}"),
+            None => err.to_string(),
+        }),
+    };
+    let fail_ev = NewAuditEvent {
         protocol: "workflow".into(),
         action: "run".into(),
         direction: "internal".into(),
@@ -206,9 +288,23 @@ pub async fn execute_workflow_on_file(
             "run_id": run_id,
             "workflow_id": workflow.id,
             "error": err.to_string(),
+            "dlq_path": dlq_saved_path,
+            "dlq_error": dlq_error,
         }),
-    });
+    };
+    let l_bg = ledger.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = l_bg.record_workflow_run(&fail_run);
+        let _ = l_bg.record(fail_ev);
+    })
+    .await;
 
+    if let Some(de) = dlq_error {
+        return Err(anyhow::Error::new(DlqPersistenceError {
+            workflow_err: err.to_string(),
+            dlq_err: de,
+        }));
+    }
     Err(err)
 }
 
@@ -355,7 +451,8 @@ async fn run_steps_once(
             WorkflowStep::GzipDecompress => {
                 let data = current_bytes;
                 current_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                    let decoder = GzDecoder::new(data.as_slice());
+                    // Use MultiGzDecoder per RFC 1952 §2.2 so multi-member `.gz` streams never truncate
+                    let decoder = MultiGzDecoder::new(data.as_slice());
                     let mut limited = decoder.take(MAX_DECOMPRESS_BYTES + 1);
                     let mut out = Vec::new();
                     limited.read_to_end(&mut out)?;
@@ -564,24 +661,58 @@ async fn run_steps_once(
     Ok((current_name, current_bytes, last_output_path, logs))
 }
 
-async fn atomic_write_file(dir: &Path, dest: &Path, data: &[u8]) -> Result<()> {
+async fn write_and_sync_temp_file(dir: &Path, data: &[u8]) -> Result<PathBuf> {
+    use tokio::io::AsyncWriteExt;
     let tmp = dir.join(format!(".tmp.{}", Uuid::new_v4().simple()));
-    tokio::fs::write(&tmp, data).await?;
+    let write_res: Result<()> = async {
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .await?;
+        f.write_all(data).await?;
+        f.sync_all().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+async fn sync_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = tokio::fs::File::open(dir).await {
+            let _ = d.sync_all().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+async fn atomic_write_file(dir: &Path, dest: &Path, data: &[u8]) -> Result<()> {
+    let tmp = write_and_sync_temp_file(dir, data).await?;
     if let Err(e) = tokio::fs::rename(&tmp, dest).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e.into());
     }
+    sync_dir_best_effort(dir).await;
     Ok(())
 }
 
 /// Race-free non-overwriting atomic write using temp file + `hard_link` + unlink.
 async fn atomic_write_file_no_overwrite(dir: &Path, dest: &Path, data: &[u8]) -> Result<()> {
-    let tmp = dir.join(format!(".tmp.{}", Uuid::new_v4().simple()));
-    tokio::fs::write(&tmp, data).await?;
+    let tmp = write_and_sync_temp_file(dir, data).await?;
     let res = tokio::fs::hard_link(&tmp, dest).await;
     let _ = tokio::fs::remove_file(&tmp).await;
     match res {
         Ok(()) => {
+            sync_dir_best_effort(dir).await;
             // Emit IN_CLOSE_WRITE without modifying file contents so Linux FolderWatch sees hard_link commits
             if let Ok(f) = tokio::fs::OpenOptions::new().append(true).open(dest).await {
                 drop(f);
@@ -595,8 +726,8 @@ async fn atomic_write_file_no_overwrite(dir: &Path, dest: &Path, data: &[u8]) ->
     }
 }
 
-/// Strip directory components and unsafe characters so untrusted filenames/templates
-/// can never escape `CopyLocal` or `shadow_dir`.
+/// Strip directory components, unsafe characters, and excessive length so untrusted
+/// filenames/templates can never escape directories or fail with `ENAMETOOLONG`.
 pub fn sanitize_output_filename(name: &str) -> String {
     let base = Path::new(name)
         .file_name()
@@ -613,10 +744,11 @@ pub fn sanitize_output_filename(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim_start_matches('.');
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    let capped: String = trimmed.chars().take(MAX_OUTPUT_FILENAME_LEN).collect();
+    if capped.is_empty() || capped == "." || capped == ".." {
         "payload.dat".to_string()
     } else {
-        trimmed.to_string()
+        capped
     }
 }
 

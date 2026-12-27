@@ -124,6 +124,20 @@ pub fn cms_verify_detached_with_replay_digest(
     let signed_data =
         SignedData::from_der(&sd_der).map_err(|e| anyhow!("parse SignedData: {e}"))?;
 
+    // Enforce RFC 5652 detached S/MIME content-type domain separation: eContentType MUST be id-data
+    // and encapsulated eContent MUST be absent (detached signature).
+    if signed_data.encap_content_info.econtent_type != rfc5911::ID_DATA {
+        return Err(anyhow!(
+            "unexpected CMS encapsulated content type: {} (expected id-data)",
+            signed_data.encap_content_info.econtent_type
+        ));
+    }
+    if signed_data.encap_content_info.econtent.is_some() {
+        return Err(anyhow!(
+            "CMS SignedData must be detached (encapsulated eContent must be absent)"
+        ));
+    }
+
     let signer_info = signed_data
         .signer_infos
         .0
@@ -149,34 +163,49 @@ pub fn cms_verify_detached_with_replay_digest(
         .map_err(|e| anyhow!("invalid RSA signature bytes: {e}"))?;
 
     let signed_bytes = if let Some(signed_attrs) = &signer_info.signed_attrs {
-        // 1. Verify messageDigest and contentType attributes per RFC 5652 §11.1–11.2
+        // 1. Verify messageDigest and contentType attributes per RFC 5652 §11.1–11.2:
+        //    each MUST appear exactly once and contain exactly one attribute value.
+        let mut digest_count = 0usize;
         let mut digest_matched = false;
+        let mut content_type_count = 0usize;
         let mut content_type_matched = false;
         for attr in signed_attrs.iter() {
-            if attr.oid == OID_MESSAGE_DIGEST
-                && let Some(val) = attr.values.iter().next()
-            {
-                let os = OctetString::from_der(&val.to_der().map_err(|e| anyhow!("{e}"))?)
-                    .map_err(|e| anyhow!("parse messageDigest OctetString: {e}"))?;
-                if os.as_bytes() == computed_digest.as_slice() {
-                    digest_matched = true;
+            if attr.oid == OID_MESSAGE_DIGEST {
+                digest_count += 1;
+                if attr.values.len() != 1 {
+                    return Err(anyhow!(
+                        "CMS messageDigest attribute must have exactly 1 value (RFC 5652 §11.2)"
+                    ));
                 }
-            } else if attr.oid == OID_CONTENT_TYPE
-                && let Some(val) = attr.values.iter().next()
-            {
-                let oid = ObjectIdentifier::from_der(&val.to_der().map_err(|e| anyhow!("{e}"))?)
-                    .map_err(|e| anyhow!("parse contentType OID: {e}"))?;
-                if oid == signed_data.encap_content_info.econtent_type {
-                    content_type_matched = true;
+                if let Some(val) = attr.values.iter().next() {
+                    let os = OctetString::from_der(&val.to_der().map_err(|e| anyhow!("{e}"))?)
+                        .map_err(|e| anyhow!("parse messageDigest OctetString: {e}"))?;
+                    if os.as_bytes() == computed_digest.as_slice() {
+                        digest_matched = true;
+                    }
+                }
+            } else if attr.oid == OID_CONTENT_TYPE {
+                content_type_count += 1;
+                if attr.values.len() != 1 {
+                    return Err(anyhow!(
+                        "CMS contentType attribute must have exactly 1 value (RFC 5652 §11.1)"
+                    ));
+                }
+                if let Some(val) = attr.values.iter().next() {
+                    let oid = ObjectIdentifier::from_der(&val.to_der().map_err(|e| anyhow!("{e}"))?)
+                        .map_err(|e| anyhow!("parse contentType OID: {e}"))?;
+                    if oid == rfc5911::ID_DATA {
+                        content_type_matched = true;
+                    }
                 }
             }
         }
-        if !digest_matched {
-            return Err(anyhow!("CMS messageDigest attribute does not match payload"));
+        if digest_count != 1 || !digest_matched {
+            return Err(anyhow!("CMS messageDigest attribute missing, duplicated, or mismatched"));
         }
-        if !content_type_matched {
+        if content_type_count != 1 || !content_type_matched {
             return Err(anyhow!(
-                "CMS contentType signed attribute missing or mismatched"
+                "CMS contentType signed attribute missing, duplicated, or not id-data"
             ));
         }
 
@@ -401,16 +430,16 @@ fn cms_decrypt_inner(
                 break;
             }
         }
-        let effective_cek = if let Some(ktri) = matched_ktri {
+        let (effective_cek, ktri_ok) = if let Some(ktri) = matched_ktri {
             match recipient_key.decrypt(Pkcs1v15Encrypt, ktri.enc_key.as_bytes()) {
-                Ok(k) if k.len() == expected_cek_len => Zeroizing::new(k),
-                _ => fallback,
+                Ok(k) if k.len() == expected_cek_len => (Zeroizing::new(k), true),
+                _ => (fallback, false),
             }
         } else {
-            fallback
+            (fallback, false)
         };
         if let Some(pt) = try_aes_cbc_decrypt(alg_oid, &effective_cek, iv, ciphertext)
-            && matched_ktri.is_some()
+            && ktri_ok
         {
             matched_result = Some((pt, effective_cek));
         }
@@ -541,5 +570,22 @@ mod tests {
         let (multi_dec, digest2) = cms_decrypt_for_recipient(&multi_der, &r_cert, &r_key).unwrap();
         assert_eq!(multi_dec, payload);
         assert_ne!(digest1, digest2, "distinct encryptions have distinct random CEK digests");
+
+        // Corrupted/empty enc_key with matching IssuerAndSerialNumber MUST NEVER succeed via random fallback CEK
+        let mut corrupt_ci = ContentInfo::from_der(&enc).unwrap();
+        let mut corrupt_env = EnvelopedData::from_der(&corrupt_ci.content.to_der().unwrap()).unwrap();
+        let mut ris = corrupt_env.recip_infos.0.into_vec();
+        if let Some(RecipientInfo::Ktri(ktri)) = ris.get_mut(0) {
+            ktri.enc_key = OctetString::new(Vec::new()).unwrap();
+        }
+        corrupt_env.recip_infos.0 = der::asn1::SetOfVec::try_from(ris).unwrap();
+        corrupt_ci.content = der::Any::from_der(&corrupt_env.to_der().unwrap()).unwrap();
+        let corrupt_der = corrupt_ci.to_der().unwrap();
+        for _ in 0..512 {
+            assert!(
+                cms_decrypt_for_recipient(&corrupt_der, &r_cert, &r_key).is_err(),
+                "failed KTRI unwrap must never accept random fallback-CEK plaintext"
+            );
+        }
     }
 }

@@ -201,6 +201,8 @@ pub async fn start_ui_server(
                 Ok(conn) => conn,
                 Err(e) => {
                     warn!("UI TCP accept error: {e}");
+                    // Brief backoff defeats 100% CPU spin loops on transient EMFILE/ENFILE errors
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
             };

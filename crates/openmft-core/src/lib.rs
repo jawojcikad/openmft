@@ -4,8 +4,8 @@ pub mod events;
 pub mod ratelimit;
 
 pub use audit::{
-    AuditEvent, AuditLedger, ChainVerificationReport, ComplianceBundle, LedgerStats, NewAuditEvent,
-    WorkflowRunRecord,
+    As2CommitOutcome, AuditEvent, AuditLedger, ChainVerificationReport, ComplianceBundle,
+    LedgerStats, NewAuditEvent, QueuedWorkflowJob, WorkflowRunRecord,
 };
 pub use config::{
     As2Config, BusinessCalendar, OpenMftConfig, PartnerConfig, RetryPolicy, SftpConfig, TlsConfig,

@@ -108,6 +108,27 @@ pub fn generate_self_signed_rsa_cert(
     generate_self_signed_tls_cert(common_name, &[common_name], &[], valid_days)
 }
 
+const MAX_CERT_VALID_DAYS: u32 = 36_500; // 100 years (safe within ASN.1 GeneralizedTime & chrono)
+
+fn compute_cert_validity(valid_days: u32) -> Result<(DateTime<Utc>, Validity)> {
+    if valid_days == 0 || valid_days > MAX_CERT_VALID_DAYS {
+        return Err(anyhow!(
+            "certificate valid_days ({valid_days}) must be between 1 and {MAX_CERT_VALID_DAYS}"
+        ));
+    }
+    let now = Utc::now();
+    let delta = Duration::try_days(i64::from(valid_days))
+        .ok_or_else(|| anyhow!("invalid certificate duration: {valid_days} days"))?;
+    let not_after = now
+        .checked_add_signed(delta)
+        .ok_or_else(|| anyhow!("certificate validity timestamp overflow"))?;
+    let validity = Validity::from_now(std::time::Duration::from_secs(
+        u64::from(valid_days) * 86_400,
+    ))
+    .map_err(|e| anyhow!("validity: {e}"))?;
+    Ok((not_after, validity))
+}
+
 /// Generate an RFC 5280-compliant 2-tier PKI (Root CA + signed End-Entity TLS Server Certificate)
 /// with `BasicConstraints(ca=false)`, `serverAuth` EKU, and Subject Alternative Names (DNS + IP),
 /// accepted strictly by `rustls-webpki` without disabling certificate verification.
@@ -117,6 +138,7 @@ pub fn generate_ca_signed_tls_cert(
     san_ips: &[IpAddr],
     valid_days: u32,
 ) -> Result<GeneratedTlsBundle> {
+    let (not_after, validity) = compute_cert_validity(valid_days)?;
     let mut rng = rand::rng();
     let ca_key = PrivateKey::new(&mut rng, 2048).context("CA RSA-2048 keygen failed")?;
     let ca_signer = pkcs1v15::SigningKey::<Sha256>::new(ca_key.clone());
@@ -132,13 +154,6 @@ pub fn generate_ca_signed_tls_cert(
         }
         SerialNumber::new(&serial_bytes).map_err(|e| anyhow!("serial number: {e}"))
     };
-
-    let now = Utc::now();
-    let not_after = now + Duration::days(valid_days as i64);
-    let validity = Validity::from_now(std::time::Duration::from_secs(
-        u64::from(valid_days) * 86_400,
-    ))
-    .map_err(|e| anyhow!("validity: {e}"))?;
 
     let ca_pub = ca_key.to_public_key();
     let ca_spki = SubjectPublicKeyInfoOwned::from_key(&ca_pub)
@@ -211,6 +226,7 @@ pub fn generate_self_signed_tls_cert(
     san_ips: &[IpAddr],
     valid_days: u32,
 ) -> Result<GeneratedX509Identity> {
+    let (not_after, validity) = compute_cert_validity(valid_days)?;
     let mut rng = rand::rng();
     let private_key = PrivateKey::new(&mut rng, 2048).context("RSA-2048 keygen failed")?;
     let signing_key = pkcs1v15::SigningKey::<Sha256>::new(private_key.clone());
@@ -226,13 +242,6 @@ pub fn generate_self_signed_tls_cert(
         serial_bytes[0] = 1;
     }
     let serial = SerialNumber::new(&serial_bytes).map_err(|e| anyhow!("serial number: {e}"))?;
-
-    let now = Utc::now();
-    let not_after = now + Duration::days(valid_days as i64);
-    let validity = Validity::from_now(std::time::Duration::from_secs(
-        u64::from(valid_days) * 86_400,
-    ))
-    .map_err(|e| anyhow!("validity error: {e}"))?;
 
     let pub_key = private_key.to_public_key();
     let spki = SubjectPublicKeyInfoOwned::from_key(&pub_key)

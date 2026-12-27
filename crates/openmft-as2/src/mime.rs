@@ -63,6 +63,234 @@ pub fn unfold_headers(raw_headers: &[u8]) -> Vec<String> {
     out
 }
 
+const MAX_DECRYPTED_MIME_HEADERS_LEN: usize = 16 * 1024;
+
+fn is_rfc2045_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_rfc2045_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_rfc2045_token_char)
+}
+
+/// Strictly validate decrypted CMS inner MIME headers per RFC 5322 / RFC 2045.
+/// Rejects non-ASCII/control bytes, bare CR, malformed header names, and malformed
+/// `Content-Type` parameters so CBC ciphertext-block splicing into the unauthenticated
+/// outer header block cannot pass header parsing or act as a chosen-ciphertext oracle.
+/// Returns the validated `Content-Type` header value.
+pub fn validate_strict_decrypted_mime_headers(raw_headers: &[u8]) -> Result<String> {
+    if raw_headers.is_empty() || raw_headers.len() > MAX_DECRYPTED_MIME_HEADERS_LEN {
+        return Err(anyhow!("decrypted MIME headers empty or exceed 16 KiB limit"));
+    }
+    for (idx, &b) in raw_headers.iter().enumerate() {
+        match b {
+            0x20..=0x7E | b'\t' | b'\n' => {}
+            b'\r' => {
+                if raw_headers.get(idx + 1) != Some(&b'\n') {
+                    return Err(anyhow!("decrypted MIME headers contain bare CR"));
+                }
+            }
+            _ => {
+                return Err(anyhow!(
+                    "decrypted MIME headers contain disallowed byte 0x{b:02x}"
+                ));
+            }
+        }
+    }
+    let text = std::str::from_utf8(raw_headers)
+        .map_err(|_| anyhow!("decrypted MIME headers are not valid ASCII/UTF-8"))?;
+
+    let mut unfolded: Vec<String> = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            return Err(anyhow!("decrypted MIME headers contain empty line"));
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let Some(prev) = unfolded.last_mut() else {
+                return Err(anyhow!(
+                    "decrypted MIME headers start with unexpected continuation line"
+                ));
+            };
+            prev.push(' ');
+            prev.push_str(line.trim());
+        } else {
+            unfolded.push(line.to_string());
+        }
+    }
+    if unfolded.is_empty() {
+        return Err(anyhow!("decrypted MIME headers contain no header fields"));
+    }
+
+    let mut content_type: Option<String> = None;
+    for line in &unfolded {
+        let Some((name, val)) = line.split_once(':') else {
+            return Err(anyhow!("decrypted MIME header line missing ':' separator"));
+        };
+        if name.is_empty() || !name.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b':') {
+            return Err(anyhow!("decrypted MIME header has invalid field name"));
+        }
+        if name.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return Err(anyhow!("duplicate Content-Type header in decrypted CMS payload"));
+            }
+            let v = val.trim();
+            validate_strict_content_type(v)?;
+            content_type = Some(v.to_string());
+        }
+    }
+
+    content_type.ok_or_else(|| anyhow!("decrypted CMS payload missing required Content-Type header"))
+}
+
+fn validate_strict_content_type(ct: &str) -> Result<()> {
+    let bytes = ct.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let mt_start = pos;
+    while pos < bytes.len() && bytes[pos] != b';' && !matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let media_type = &ct[mt_start..pos];
+    let Some((mtype, msub)) = media_type.split_once('/') else {
+        return Err(anyhow!("invalid MIME Content-Type media type"));
+    };
+    if !is_rfc2045_token(mtype) || !is_rfc2045_token(msub) {
+        return Err(anyhow!("invalid MIME Content-Type type/subtype token"));
+    }
+
+    let mut has_boundary = false;
+    let mut protocol_val: Option<String> = None;
+
+    while pos < bytes.len() {
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        if bytes[pos] != b';' {
+            return Err(anyhow!("unexpected token in MIME Content-Type header"));
+        }
+        pos += 1;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let pname_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'=' && !matches!(bytes[pos], b' ' | b'\t' | b';')
+        {
+            pos += 1;
+        }
+        let pname = &ct[pname_start..pos];
+        if !is_rfc2045_token(pname) {
+            return Err(anyhow!("invalid MIME Content-Type parameter name"));
+        }
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'=' {
+            return Err(anyhow!("MIME Content-Type parameter missing '='"));
+        }
+        pos += 1;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return Err(anyhow!("MIME Content-Type parameter missing value"));
+        }
+        let pval = if bytes[pos] == b'"' {
+            pos += 1;
+            let mut val_buf = String::new();
+            let mut closed = false;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b'\\' => {
+                        pos += 1;
+                        if pos >= bytes.len() {
+                            return Err(anyhow!("unterminated escape in MIME quoted parameter"));
+                        }
+                        val_buf.push(bytes[pos] as char);
+                        pos += 1;
+                    }
+                    b'"' => {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    }
+                    b => {
+                        val_buf.push(b as char);
+                        pos += 1;
+                    }
+                }
+            }
+            if !closed {
+                return Err(anyhow!("unterminated quoted parameter in MIME Content-Type"));
+            }
+            val_buf
+        } else {
+            let v_start = pos;
+            while pos < bytes.len() && bytes[pos] != b';' && !matches!(bytes[pos], b' ' | b'\t') {
+                pos += 1;
+            }
+            let tok = &ct[v_start..pos];
+            if !is_rfc2045_token(tok) {
+                return Err(anyhow!("invalid unquoted MIME Content-Type parameter value"));
+            }
+            tok.to_string()
+        };
+
+        if pname.eq_ignore_ascii_case("boundary") && !pval.is_empty() {
+            has_boundary = true;
+        } else if pname.eq_ignore_ascii_case("protocol") {
+            protocol_val = Some(pval);
+        }
+    }
+
+    if mtype.eq_ignore_ascii_case("multipart") && msub.eq_ignore_ascii_case("signed") {
+        if !has_boundary {
+            return Err(anyhow!(
+                "multipart/signed Content-Type missing boundary parameter"
+            ));
+        }
+        match protocol_val
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("application/pkcs7-signature") | Some("application/x-pkcs7-signature") => {}
+            _ => {
+                return Err(anyhow!(
+                    "multipart/signed Content-Type missing or invalid protocol parameter"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Extract a header's full unfolded value by case-insensitive header name (UTF-8 panic-free).
 pub fn extract_header_value(raw_headers: &[u8], header_name: &str) -> Option<String> {
     for line in unfold_headers(raw_headers) {
@@ -134,28 +362,39 @@ pub fn build_multipart_signed(
     Ok((content_type, body))
 }
 
-/// Parse & verify a `multipart/signed` body; returns the exact verified signed part bytes.
+/// Parse & verify a `multipart/signed` body (standard RFC 2046 preamble allowed, suitable for
+/// unencrypted RFC 4130 signed MDNs); returns the exact verified signed part bytes.
 pub fn parse_and_verify_multipart_signed(
     content_type: &str,
     body: &[u8],
     expected_signer_cert: &Certificate,
 ) -> Result<Vec<u8>> {
-    parse_and_verify_multipart_signed_with_replay_digest(content_type, body, expected_signer_cert)
-        .map(|(entity, _)| entity)
+    parse_and_verify_multipart_signed_with_replay_digest(
+        content_type,
+        body,
+        expected_signer_cert,
+        false,
+    )
+    .map(|(entity, _)| entity)
 }
 
 /// Parse & verify a `multipart/signed` body; returns `(verified_signed_entity, canonical_sig_replay_digest)`.
+///
+/// When `strict_enclosure` is `true` (used for decrypted encrypted+signed CMS envelopes), rejects any
+/// non-empty preamble or trailing epilogue after `--boundary--` to defeat CBC block-appending Vaudenay
+/// padding oracles. When `false` (unencrypted MDNs / signed-only), permits RFC 2046 MIME preambles.
 pub fn parse_and_verify_multipart_signed_with_replay_digest(
     content_type: &str,
     body: &[u8],
     expected_signer_cert: &Certificate,
+    strict_enclosure: bool,
 ) -> Result<(Vec<u8>, String)> {
     let boundary = extract_param(content_type, "boundary")
         .ok_or_else(|| anyhow!("multipart/signed missing boundary parameter"))?;
-    let parts = split_multipart_parts(body, &boundary)?;
-    if parts.len() < 2 {
+    let parts = split_multipart_parts(body, &boundary, strict_enclosure)?;
+    if parts.len() != 2 {
         return Err(anyhow!(
-            "multipart/signed expected 2 parts, found {}",
+            "multipart/signed expected exactly 2 parts (RFC 1847 §2.1), found {}",
             parts.len()
         ));
     }
@@ -236,7 +475,7 @@ pub fn parse_mdn(
 
     // Locate the machine-readable `message/disposition-notification` part if multipart/report
     let notification_bytes = if let Some(boundary) = extract_param(&report_ct, "boundary") {
-        let parts = split_multipart_parts(&report_body, &boundary)?;
+        let parts = split_multipart_parts(&report_body, &boundary, false)?;
         let mut found = None;
         for part in parts {
             if let Some((hdrs, pbody)) = split_headers_body(&part) {
@@ -252,12 +491,12 @@ pub fn parse_mdn(
         report_body
     };
 
-    let text = String::from_utf8_lossy(&notification_bytes);
     let mut disposition = String::new();
     let mut received_mic = None;
     let mut original_message_id = None;
 
-    for line in text.lines() {
+    // Unfold RFC 5322 / RFC 3798 folded multiline notification headers (CRLF + LWSP)
+    for line in unfold_headers(&notification_bytes) {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("disposition:") {
@@ -316,7 +555,13 @@ pub fn split_headers_body(data: &[u8]) -> Option<(&[u8], &[u8])> {
     }
 }
 
-fn split_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<Vec<u8>>> {
+const MAX_MULTIPART_PARTS: usize = 16;
+
+fn split_multipart_parts(
+    body: &[u8],
+    boundary: &str,
+    strict_enclosure: bool,
+) -> Result<Vec<Vec<u8>>> {
     // RFC 2046 §5.1.1: boundary must be 1..=70 printable ASCII characters, not ending with space.
     if boundary.is_empty() || boundary.len() > 70 {
         return Err(anyhow!(
@@ -362,6 +607,14 @@ fn split_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<Vec<u8>>> {
                 };
                 if let Some(cstart) = content_start {
                     markers.push((pos, is_closing, cstart));
+                    if is_closing {
+                        break;
+                    }
+                    if markers.len() > MAX_MULTIPART_PARTS + 1 {
+                        return Err(anyhow!(
+                            "multipart payload exceeded maximum allowed parts ({MAX_MULTIPART_PARTS})"
+                        ));
+                    }
                     idx = cstart.max(pos + 1);
                     continue;
                 }
@@ -373,6 +626,21 @@ fn split_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<Vec<u8>>> {
     }
     if markers.len() < 2 {
         return Err(anyhow!("could not locate multipart boundary markers"));
+    }
+    if strict_enclosure {
+        let first = markers[0];
+        let last = markers[markers.len() - 1];
+        if !last.1 {
+            return Err(anyhow!("multipart/signed missing closing boundary delimiter"));
+        }
+        if first.0 != 0 {
+            return Err(anyhow!("multipart/signed contains unexpected preamble bytes"));
+        }
+        if last.2 != body.len() {
+            return Err(anyhow!(
+                "multipart/signed contains unexpected trailing epilogue bytes"
+            ));
+        }
     }
 
     let mut parts = Vec::new();

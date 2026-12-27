@@ -70,7 +70,8 @@ impl OpenMftConfig {
             std::fs::create_dir_all(parent)?;
         }
         let yaml = serde_yaml::to_string(self)?;
-        std::fs::write(path.as_ref(), yaml)?;
+        // Config files may contain ui.api_token, password hashes, or step credentials — write 0o600 atomically!
+        write_secret_file(path.as_ref(), yaml.as_bytes())?;
         Ok(())
     }
 
@@ -164,6 +165,18 @@ impl OpenMftConfig {
                             cron
                         );
                     }
+                    let normalized = normalize_cron_expr(cron);
+                    if std::str::FromStr::from_str(&normalized)
+                        .map(|_: cron::Schedule| ())
+                        .is_err()
+                    {
+                        anyhow::bail!(
+                            "workflow '{}' has invalid cron expression '{}' (normalized: '{}')",
+                            wf.id,
+                            cron,
+                            normalized
+                        );
+                    }
                     if glob::Pattern::new(pattern).is_err() {
                         anyhow::bail!(
                             "workflow '{}' has invalid schedule glob pattern '{}'",
@@ -241,15 +254,37 @@ impl OpenMftConfig {
                     anyhow::bail!("as2.tls.key_path does not exist: {:?}", tls.key_path);
                 }
             }
-        }
-        if self.ui.enabled
-            && let Some(tls) = &self.ui.tls
-        {
-            if !tls.cert_path.exists() {
-                anyhow::bail!("ui.tls.cert_path does not exist: {:?}", tls.cert_path);
+            let has_as2_partners = self
+                .partners
+                .iter()
+                .any(|p| p.enabled && p.as2_id.is_some());
+            if has_as2_partners {
+                if !self.as2.cert_path.exists() {
+                    anyhow::bail!("as2.cert_path does not exist: {:?}", self.as2.cert_path);
+                }
+                if !self.as2.key_path.exists() {
+                    anyhow::bail!("as2.key_path does not exist: {:?}", self.as2.key_path);
+                }
             }
-            if !tls.key_path.exists() {
-                anyhow::bail!("ui.tls.key_path does not exist: {:?}", tls.key_path);
+        }
+        if self.ui.enabled {
+            if let Some(tok) = &self.ui.api_token
+                && tok.trim().is_empty()
+            {
+                anyhow::bail!(
+                    "ui.api_token cannot be empty or whitespace (omit ui.api_token to disable auth)"
+                );
+            }
+            if self.ui.auth_rate_limit_per_min == 0 || self.ui.auth_rate_limit_burst == 0 {
+                anyhow::bail!("ui auth rate limit settings must be >= 1");
+            }
+            if let Some(tls) = &self.ui.tls {
+                if !tls.cert_path.exists() {
+                    anyhow::bail!("ui.tls.cert_path does not exist: {:?}", tls.cert_path);
+                }
+                if !tls.key_path.exists() {
+                    anyhow::bail!("ui.tls.key_path does not exist: {:?}", tls.key_path);
+                }
             }
         }
         Ok(())
@@ -741,6 +776,107 @@ impl Default for RetryPolicy {
     }
 }
 
+/// Convert standard 5-field Unix cron (`min hour dom month dow`, where `dow` uses
+/// `0|7=Sun, 1=Mon, ..., 6=Sat`) into 6-field Quartz cron (`sec min hour dom month dow`,
+/// where `cron 0.15` uses `1=Sun, 2=Mon, ..., 7=Sat`).
+/// 6- and 7-field expressions are assumed to already be in Quartz format.
+pub fn normalize_cron_expr(expr: &str) -> String {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() == 5 {
+        let converted_dow = convert_unix_dow_field_to_quartz(fields[4]);
+        format!(
+            "0 {} {} {} {} {}",
+            fields[0], fields[1], fields[2], fields[3], converted_dow
+        )
+    } else {
+        expr.trim().to_string()
+    }
+}
+
+fn unix_dow_to_quartz(d: u8) -> Option<u8> {
+    match d {
+        0 | 7 => Some(1), // Sunday
+        1..=6 => Some(d + 1),
+        _ => None,
+    }
+}
+
+fn convert_unix_dow_field_to_quartz(field: &str) -> String {
+    field
+        .split(',')
+        .map(convert_unix_dow_item_to_quartz)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn convert_unix_dow_item_to_quartz(item: &str) -> String {
+    let (base, step_opt) = match item.split_once('/') {
+        Some((b, s)) => (b, Some(s)),
+        None => (item, None),
+    };
+    if let Some((start_s, end_s)) = base.split_once('-') {
+        if let (Ok(start), Ok(end)) = (start_s.parse::<u8>(), end_s.parse::<u8>())
+            && start <= 7
+            && end <= 7
+            && start <= end
+        {
+            let step = match step_opt {
+                None => 1usize,
+                Some(s) => match s.parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return item.to_string(),
+                },
+            };
+            if step == 1 && end <= 6 {
+                // Contiguous non-wrapping range (e.g. 1-5 -> 2-6, 0-6 -> 1-7)
+                return format!("{}-{}", start + 1, end + 1);
+            }
+            // Expand stepped or Sunday-7 ranges (e.g. 5-7 -> 1,6,7; 0-6/2 -> 1,3,5,7)
+            let mut days: Vec<u8> = (start..=end)
+                .step_by(step)
+                .filter_map(unix_dow_to_quartz)
+                .collect();
+            days.sort_unstable();
+            days.dedup();
+            return days
+                .into_iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+        }
+        return item.to_string();
+    }
+    if let Ok(d) = base.parse::<u8>()
+        && let Some(q) = unix_dow_to_quartz(d)
+    {
+        return match step_opt {
+            Some(step_s) => {
+                if let Ok(step) = step_s.parse::<usize>()
+                    && step > 0
+                {
+                    let mut days: Vec<u8> = (d..=6)
+                        .step_by(step)
+                        .filter_map(unix_dow_to_quartz)
+                        .collect();
+                    if days.is_empty() {
+                        days.push(q);
+                    }
+                    days.sort_unstable();
+                    days.dedup();
+                    days.into_iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                } else {
+                    item.to_string()
+                }
+            }
+            None => q.to_string(),
+        };
+    }
+    item.to_string()
+}
+
 /// Hash a password using Argon2id with a random salt.
 pub fn hash_password(password: &str) -> Result<String> {
     let argon2 = Argon2::default();
@@ -781,5 +917,65 @@ mod tests {
         assert!(!cal.is_business_day(NaiveDate::from_ymd_opt(2026, 12, 27).unwrap()));
         // 2026-12-28 is Monday (business day)
         assert!(cal.is_business_day(NaiveDate::from_ymd_opt(2026, 12, 28).unwrap()));
+    }
+
+    #[test]
+    fn normalize_cron_converts_unix_dow_to_quartz_accurately() {
+        use chrono::{Datelike, TimeZone, Utc, Weekday};
+        use std::str::FromStr;
+
+        // 1-5 in Unix cron MUST be Monday..Friday (NOT Sunday..Thursday!)
+        let mon_fri = normalize_cron_expr("0 6 * * 1-5");
+        assert_eq!(mon_fri, "0 0 6 * * 2-6");
+        let sched = cron::Schedule::from_str(&mon_fri).unwrap();
+        let start = Utc.with_ymd_and_hms(2026, 12, 27, 0, 0, 0).unwrap(); // Sunday
+        let next_five: Vec<Weekday> = sched.after(&start).take(5).map(|dt| dt.weekday()).collect();
+        assert_eq!(
+            next_five,
+            vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri
+            ]
+        );
+
+        // 0 and 7 in Unix cron MUST both fire on Sunday
+        for sun_expr in ["0 6 * * 0", "0 6 * * 7"] {
+            let norm = normalize_cron_expr(sun_expr);
+            assert_eq!(norm, "0 0 6 * * 1");
+            let s = cron::Schedule::from_str(&norm).unwrap();
+            assert_eq!(s.after(&start).next().unwrap().weekday(), Weekday::Sun);
+        }
+
+        // Wrapping Fri-Sun range (5-7) -> Fri, Sat, Sun (1,6,7)
+        let fri_sun = normalize_cron_expr("0 6 * * 5-7");
+        assert_eq!(fri_sun, "0 0 6 * * 1,6,7");
+        let s_fs = cron::Schedule::from_str(&fri_sun).unwrap();
+        let next_three: Vec<Weekday> = s_fs.after(&start).take(3).map(|dt| dt.weekday()).collect();
+        assert_eq!(next_three, vec![Weekday::Sun, Weekday::Fri, Weekday::Sat]);
+
+        // Named days and 6-field Quartz expressions pass through unchanged
+        assert_eq!(normalize_cron_expr("0 6 * * MON-FRI"), "0 0 6 * * MON-FRI");
+        assert_eq!(normalize_cron_expr("0 0 6 * * 2-6"), "0 0 6 * * 2-6");
+
+        // Invalid cron expression is rejected by OpenMftConfig::validate()
+        let mut cfg = OpenMftConfig::default();
+        cfg.workflows.push(WorkflowConfig {
+            id: "bad_cron".into(),
+            name: "Bad Cron".into(),
+            enabled: true,
+            trigger: WorkflowTrigger::Schedule {
+                cron: "99 99 * * *".into(),
+                calendar: None,
+                source_dir: std::path::PathBuf::from("/tmp"),
+                pattern: "*".into(),
+            },
+            steps: Vec::new(),
+            retry: RetryPolicy::default(),
+            shadow_mode: false,
+        });
+        assert!(cfg.validate().is_err());
     }
 }
